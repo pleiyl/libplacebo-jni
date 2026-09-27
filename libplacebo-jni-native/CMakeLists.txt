@@ -138,10 +138,11 @@ set(SOURCES
     src/libav_impl.c
     src/stb_image_write_impl.cpp
     src/placebo_jni.cpp
+    src/placebo_framegen.cpp
 )
 
 if(WIN32)
-    list(APPEND SOURCES src/d3d11va_native_jni.cpp)
+    list(APPEND SOURCES src/d3d11va_native_jni.cpp src/d3d12va_native_jni.cpp)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

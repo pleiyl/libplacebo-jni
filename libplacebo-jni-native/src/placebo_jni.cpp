@@ -38,6 +38,8 @@
 #define PL_LIBAV_IMPLEMENTATION 0
 #include <libplacebo/utils/libav.h>
 
+#include "placebo_framegen.h"
+
 #include <vulkan/vulkan.h>
 #ifdef _WIN32
     #include <vulkan/vulkan_win32.h>
@@ -776,13 +778,43 @@ bool isColorSpaceSupportedByPhysicalDevice(VkPhysicalDevice device, VkColorSpace
     return false;
 }
 
+// Whether the surface offers the mode, and false when the question could not be put.
+//
+// Both result codes used to be discarded, which left a failed enumeration indistinguishable from
+// a surface that genuinely offers nothing: either way the count stayed at zero and every mode read
+// back as unsupported. False is still the answer when the query fails, because the spec requires
+// the mode handed to vkCreateSwapchainKHR to be one the surface reported and a driver is entitled
+// to reject or misbehave on any other, so a mode that could not be confirmed must not be asked
+// for. What changes is that the log now says which of the two happened.
 bool isPresentModeSupportedByPhysicalDevice(VkPhysicalDevice device, VkPresentModeKHR presentMode, VkSurfaceKHR vkSurfaceKHR)
 {
     uint32_t presentModeCount = 0;
-    vk_funcs.vkGetPhysicalDeviceSurfacePresentModesKHR(device, vkSurfaceKHR, &presentModeCount, nullptr);
+    VkResult res = vk_funcs.vkGetPhysicalDeviceSurfacePresentModesKHR(device, vkSurfaceKHR, &presentModeCount, nullptr);
+    if (res != VK_SUCCESS) {
+        LogCallbackFunction(nullptr, PL_LOG_WARN,
+            ("Could not count the surface present modes, VkResult " + std::to_string(static_cast<int>(res))
+                + ", treating every mode as unsupported").c_str());
+        return false;
+    }
+
+    if (presentModeCount == 0) {
+        // An empty vector can hand back a null pointer, which the second call would read as another
+        // count query: it would then write the real count back and leave the loop below walking a
+        // vector that was never filled. A valid surface always offers FIFO, so this is a guard
+        // against a driver misbehaving rather than a case that is expected to happen.
+        return false;
+    }
 
     std::vector<VkPresentModeKHR> presentModes(presentModeCount);
-    vk_funcs.vkGetPhysicalDeviceSurfacePresentModesKHR(device, vkSurfaceKHR, &presentModeCount, presentModes.data());
+    res = vk_funcs.vkGetPhysicalDeviceSurfacePresentModesKHR(device, vkSurfaceKHR, &presentModeCount, presentModes.data());
+    // VK_INCOMPLETE means more modes appeared between the two calls, leaving a prefix of the real
+    // list. Still usable for this: a mode found in a prefix is offered either way.
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        LogCallbackFunction(nullptr, PL_LOG_WARN,
+            ("Could not read the surface present modes, VkResult " + std::to_string(static_cast<int>(res))
+                + ", treating every mode as unsupported").c_str());
+        return false;
+    }
 
     for (uint32_t i = 0; i < presentModeCount; i++) {
         if (presentModes[i] == presentMode) {
@@ -843,11 +875,18 @@ bool tryInitializeDevice(pl_log log,
       return false;
   }
 
+  // PL_VULKAN_DEFAULTS is not decoration. Leaving it out zero-initialises the three fields it
+  // carries, and none of the three is harmless at zero: async_transfer and async_compute are
+  // documented as on by default and turn off, so transfers and compute lose their own queue
+  // families and queue behind the graphics work, and queue_count means "every queue the device
+  // has" at zero rather than the one libplacebo recommends, its own header warning that more
+  // "can actually decrease performance".
   struct pl_vulkan_params vulkan_params = {
       .instance = instance->instance,
       .get_proc_addr = instance->get_proc_addr,
       .surface = vkSurfaceKHR,
       .device = device,
+      PL_VULKAN_DEFAULTS
       .extra_queues = hwAccelBackend ? static_cast<VkQueueFlags>(VK_QUEUE_VIDEO_DECODE_BIT_KHR) : static_cast<VkQueueFlags>(0),
       .opt_extensions = opt_dev_extensions,
       .num_opt_extensions = std::size(opt_dev_extensions),
@@ -1182,6 +1221,9 @@ std::atomic<unsigned int> lightBarArgb{0};
 // because the resources belong to the gpu that plVulkanDestroy tears down.
 namespace { void ambient_destroy(); }
 
+// Same reason: the generator's textures are owned by that gpu as well.
+void fg_teardown();
+
 extern "C"
 JNIEXPORT void JNICALL Java_com_grill_placebo_PlaceboManager_plVulkanDestroy
   (JNIEnv *env, jobject obj, jlong placebo_vulkan) {
@@ -1189,6 +1231,7 @@ JNIEXPORT void JNICALL Java_com_grill_placebo_PlaceboManager_plVulkanDestroy
   fsr1_destroy_hooks();
   custom_shader_release_hook();
   ambient_destroy();
+  fg_teardown();
 
   pl_vulkan vulkan = reinterpret_cast<pl_vulkan>(placebo_vulkan);
   if (vulkan != nullptr) {
@@ -1493,6 +1536,42 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchain
 }
 
 extern "C"
+JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateClockedSwapchain
+  (JNIEnv *env, jobject obj, jlong placebo_vulkan, jlong surface, jint vkPresentModeKHR) {
+  pl_vulkan vulkan = reinterpret_cast<pl_vulkan>(placebo_vulkan);
+  VkSurfaceKHR vkSurfaceKHR = reinterpret_cast<VkSurfaceKHR>(static_cast<uint64_t>(surface));
+  VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+
+  switch (vkPresentModeKHR) {
+      case 0: // VK_PRESENT_MODE_IMMEDIATE_KHR
+          present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+          break;
+      case 1: // VK_PRESENT_MODE_MAILBOX_KHR
+          present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+          break;
+      case 2: // VK_PRESENT_MODE_FIFO_KHR
+          present_mode = VK_PRESENT_MODE_FIFO_KHR;
+          break;
+      case 3: // VK_PRESENT_MODE_FIFO_RELAXED_KHR
+          present_mode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+          break;
+  }
+
+  struct pl_vulkan_swapchain_params swapchain_params = {
+      .surface = vkSurfaceKHR,
+      .present_mode = present_mode,
+      .swapchain_depth = 2,
+  };
+
+  LogCallbackFunction(nullptr, PL_LOG_INFO,
+      ("Using present mode " + std::to_string(static_cast<int>(present_mode))
+       + " two frames deep (clocked by the swapchain)").c_str());
+
+  pl_swapchain placebo_swapchain = pl_vulkan_create_swapchain(vulkan, &swapchain_params);
+  return reinterpret_cast<jlong>(placebo_swapchain);
+}
+
+extern "C"
 JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainWithBestPresentMode
   (JNIEnv *env, jobject obj, jlong placebo_vulkan, jlong surface, jboolean vsync) {
   pl_vulkan vulkan = reinterpret_cast<pl_vulkan>(placebo_vulkan);
@@ -1500,7 +1579,7 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainW
   VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR; // Default mode
 
   if(vsync) {
-      LogCallbackFunction(nullptr, PL_LOG_INFO, "Using VK_PRESENT_MODE_MAILBOX_KHR present mode with V-Sync enabled");
+      LogCallbackFunction(nullptr, PL_LOG_INFO, "Using VK_PRESENT_MODE_FIFO_KHR present mode with V-Sync enabled");
       present_mode = VK_PRESENT_MODE_FIFO_KHR;
   } else {
       if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR)) {
@@ -1535,6 +1614,149 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainW
 
   pl_swapchain placebo_swapchain = pl_vulkan_create_swapchain(vulkan, &swapchain_params);
   return reinterpret_cast<jlong>(placebo_swapchain);
+}
+
+static void logSurfacePresentModes(VkPhysicalDevice device, VkSurfaceKHR vkSurfaceKHR);
+
+extern "C"
+JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainForPacing
+  (JNIEnv *env, jobject obj, jlong placebo_vulkan, jlong surface, jboolean vsync, jboolean externallyPaced) {
+  // externallyPaced asserts that something is deciding the moment of each present as this is
+  // called, and is not merely a statement that the session would like to. Everything below trades
+  // away the swapchain's own vblank wait on the strength of that, so a caller that passes true
+  // while the pacer is idle or failed to start is asking for a mode that only tears. A display too
+  // slow to have a spare vsync counts as idle: it generates nothing, so it gains nothing here.
+  //
+  // Reserved for frame generation, not for frame pacing in general. Plain pacing has shipped on the
+  // heuristic below for a long time, and moving it off FIFO changes the present behaviour of every
+  // existing paced session for a latency win that is worth measuring on its own before it is taken.
+  if (!externallyPaced) {
+      return Java_com_grill_placebo_PlaceboManager_plCreateSwapchainWithBestPresentMode(
+          env, obj, placebo_vulkan, surface, vsync);
+  }
+
+  pl_vulkan vulkan = reinterpret_cast<pl_vulkan>(placebo_vulkan);
+  VkSurfaceKHR vkSurfaceKHR = reinterpret_cast<VkSurfaceKHR>(static_cast<uint64_t>(surface));
+
+  logSurfacePresentModes(vulkan->phys_device, vkSurfaceKHR);
+
+  // An external pacer already decides when a frame may be presented, so the
+  // swapchain must not block on vblank a second time. FIFO would do exactly
+  // that: the pacer wakes at vblank, renders, and then the present call sleeps
+  // until the *next* one, costing a full refresh of latency and overriding the
+  // schedule the pacer just computed. MAILBOX returns immediately and lets the
+  // newest image replace whatever is queued, which is the same contract the
+  // D3D11 backend gets from FLIP_DISCARD with a sync interval of 0.
+  VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+  if (vsync) {
+      if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_MAILBOX_KHR, vkSurfaceKHR)) {
+          LogCallbackFunction(nullptr, PL_LOG_INFO,
+              "Using VK_PRESENT_MODE_MAILBOX_KHR present mode (V-Sync on, externally paced)");
+          present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+      } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR)) {
+          // MAILBOX is optional and a Windows driver presenting through DXGI has nothing native to
+          // build it out of, so a surface without it is the common case rather than the exception.
+          // That left FIFO, which double-paces: measured against a 60 fps stream doubled to 120,
+          // it held a frame past its vsync on a fifth of the intervals and presented twice inside
+          // one on an eighth more, where IMMEDIATE cut both by roughly a third.
+          //
+          // Reaching for a tearing mode while the setting says V-Sync on needs justifying, and the
+          // justification is that the pacer is already doing what V-Sync would. It wakes on the
+          // vblank and presents there, so frames land at the boundary by construction rather than
+          // because the swapchain forced them to; IMMEDIATE only removes a second wait for a
+          // boundary that has just been waited for. What it gives up is the guarantee, which costs
+          // a tear on the intervals the pacer does not hit squarely. Without frame generation none
+          // of this applies and nothing here is reached, because only that path asks to be paced
+          // externally at all.
+          LogCallbackFunction(nullptr, PL_LOG_INFO,
+              "MAILBOX unavailable, using VK_PRESENT_MODE_IMMEDIATE_KHR (V-Sync on, externally paced)");
+          present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+      } else {
+          // Correct but double-paced, and the only mode a surface must offer.
+          LogCallbackFunction(nullptr, PL_LOG_INFO,
+              "Neither MAILBOX nor IMMEDIATE available, falling back to VK_PRESENT_MODE_FIFO_KHR (V-Sync on, externally paced)");
+      }
+  } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR)) {
+      LogCallbackFunction(nullptr, PL_LOG_INFO,
+          "Using VK_PRESENT_MODE_IMMEDIATE_KHR present mode (V-Sync off, externally paced)");
+      present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+  } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_MAILBOX_KHR, vkSurfaceKHR)) {
+      LogCallbackFunction(nullptr, PL_LOG_INFO,
+          "Immediate unavailable, using VK_PRESENT_MODE_MAILBOX_KHR (V-Sync off, externally paced)");
+      present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+  } else {
+      LogCallbackFunction(nullptr, PL_LOG_INFO,
+          "Using VK_PRESENT_MODE_FIFO_KHR present mode (V-Sync off, externally paced)");
+  }
+
+  // libplacebo asks for swapchain_depth + 1 images, and MAILBOX needs three to
+  // mean anything: with two, one is on screen and one is being drawn, so the
+  // acquire has nothing left to hand back and blocks until vblank frees the
+  // displayed one, which is the FIFO behaviour this is here to avoid. A depth
+  // of 2 also lets the pacer start the next frame while the last is in flight
+  // instead of stalling on it in submit.
+  struct pl_vulkan_swapchain_params swapchain_params = {
+      .surface = vkSurfaceKHR,
+      .present_mode = present_mode,
+      .swapchain_depth = 2,
+  };
+
+  pl_swapchain placebo_swapchain = pl_vulkan_create_swapchain(vulkan, &swapchain_params);
+  return reinterpret_cast<jlong>(placebo_swapchain);
+}
+
+// Records what the surface actually offers, and says so when it could not be asked.
+//
+// Written once per paced session so that a report of judder can be read without the reporter
+// having to reproduce anything: which mode was chosen only means something next to the list it
+// was chosen from. MAILBOX is optional in the spec and a Windows driver presenting through DXGI
+// has no native equivalent to emulate it with, so its absence is ordinary rather than a fault,
+// and worth being able to confirm at a glance.
+static void logSurfacePresentModes(VkPhysicalDevice device, VkSurfaceKHR vkSurfaceKHR)
+{
+    uint32_t count = 0;
+    VkResult res = vk_funcs.vkGetPhysicalDeviceSurfacePresentModesKHR(device, vkSurfaceKHR, &count, nullptr);
+    if (res != VK_SUCCESS) {
+        LogCallbackFunction(nullptr, PL_LOG_WARN,
+            ("Could not count the surface present modes, VkResult "
+                + std::to_string(static_cast<int>(res))).c_str());
+        return;
+    }
+
+    if (count == 0) {
+        LogCallbackFunction(nullptr, PL_LOG_WARN, "Surface reported no present modes at all");
+        return;
+    }
+
+    std::vector<VkPresentModeKHR> modes(count);
+    res = vk_funcs.vkGetPhysicalDeviceSurfacePresentModesKHR(device, vkSurfaceKHR, &count, modes.data());
+    // Tolerating VK_INCOMPLETE the same way the query that picks the mode does. Refusing it here would
+    // print a failure for a surface the chooser read happily, in the one case this log exists to settle.
+    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {
+        LogCallbackFunction(nullptr, PL_LOG_WARN,
+            ("Could not read the surface present modes, VkResult "
+                + std::to_string(static_cast<int>(res))).c_str());
+        return;
+    }
+
+    std::string list;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!list.empty())
+            list += ", ";
+        switch (modes[i]) {
+            case VK_PRESENT_MODE_IMMEDIATE_KHR:    list += "IMMEDIATE"; break;
+            case VK_PRESENT_MODE_MAILBOX_KHR:      list += "MAILBOX"; break;
+            case VK_PRESENT_MODE_FIFO_KHR:         list += "FIFO"; break;
+            case VK_PRESENT_MODE_FIFO_RELAXED_KHR: list += "FIFO_RELAXED"; break;
+            default:
+                list += std::to_string(static_cast<int>(modes[i]));
+                break;
+        }
+    }
+
+    LogCallbackFunction(nullptr, PL_LOG_INFO,
+        ("Surface present modes reported (" + std::to_string(count) + "): "
+            + (list.empty() ? "none" : list)).c_str());
 }
 
 extern "C"
@@ -2356,17 +2578,22 @@ bool ambient_dispatch_reduce(float blend)
 // Draws the background into the bars of the swapchain image. Returns false when
 // anything went wrong, in which case the caller lets libplacebo clear the border
 // as usual and the frame simply shows the black bars of today.
+// `dst` is the texture the bars are drawn into and `flipped` its orientation.
+// Normally that is the swapchain image, but frame generation renders the video
+// into an intermediate first and needs the bars to land there instead, or the
+// copy onto the swapchain would paint over them.
 bool ambient_fill_border(pl_gpu gpu,
                          int mode,
                          const struct pl_frame *image,
                          const struct pl_frame *target,
-                         const struct pl_swapchain_frame *sc_frame)
+                         pl_tex dst,
+                         bool flipped)
 {
-    if (!sc_frame || !sc_frame->fbo)
+    if (!dst)
         return false;
 
-    const int fbWidth = sc_frame->fbo->params.w;
-    const int fbHeight = sc_frame->fbo->params.h;
+    const int fbWidth = dst->params.w;
+    const int fbHeight = dst->params.h;
 
     AmbientBars bars;
     if (!ambient_compute_bars(target, fbWidth, fbHeight, bars))
@@ -2437,8 +2664,8 @@ bool ambient_fill_border(pl_gpu gpu,
     }
 
     for (int i = 0; i < bars.count; i++) {
-        if (!ambient_dispatch_fill(sc_frame->fbo, source, description, body, bars, i,
-                                   sc_frame->flipped,
+        if (!ambient_dispatch_fill(dst, source, description, body, bars, i,
+                                   flipped,
                                    dim, band, falloff, tapNear, tapFar))
             return false;
     }
@@ -2520,7 +2747,7 @@ bool render_avframe(AVFrame *raw_frame,
     const int ambient_mode = ambientMode.load(std::memory_order_relaxed);
     if (ambient_mode != AMBIENT_MODE_OFF && renderingFormat.load(std::memory_order_relaxed) == 0) {
         if (ambient_fill_border(vulkan->gpu, ambient_mode, &placebo_frame,
-                                &target_frame, &m_SwapchainFrame)) {
+                                &target_frame, m_SwapchainFrame.fbo, m_SwapchainFrame.flipped)) {
             // The bars already hold the background, so the video must not clear
             // over it. A failure above keeps the border libplacebo would draw.
             params.border = PL_CLEAR_SKIP;
@@ -2559,7 +2786,300 @@ bool render_avframe(AVFrame *raw_frame,
     return rendered;
 }
 
+// ------------------------------------------------------- frame generation --
+//
+// The pacer splits a real frame into a decode and a present so that synthetic
+// frames can go out on the vsyncs in between. plWaitToRender has already
+// acquired the swapchain image by the time either runs, which is what lets the
+// intermediate below inherit the exact colour space it will be presented in.
+//
+// Everything here is reached only while a generator exists. A session that
+// never enables the feature does not allocate one and never enters this code.
+
+FgContext *g_fg = nullptr;
+
+// The gpu the generator was built on. Overlapping sessions are possible: a
+// backend that finds a newer one has already claimed libplacebo skips its own
+// plVulkanDestroy, and so skips the teardown below, leaving this pointing at
+// the older session's device. Remembering it lets the next session notice and
+// rebuild rather than dispatch onto textures that are no longer its own.
+pl_gpu g_fg_gpu = nullptr;
+
+// A pl_frame covering all of `tex`, carrying the acquired swapchain image's
+// colour space and bit depth so that the copy at present time converts nothing
+// and the dithering happens in the same place it does without generation.
+// Unflipped on purpose: the swapchain's own flip is applied once, by the
+// present, and inheriting it here would apply it twice.
+void fg_frame_for_tex(struct pl_frame *out, pl_tex tex)
+{
+    struct pl_swapchain_frame as_swapchain = m_SwapchainFrame;
+    as_swapchain.fbo = tex;
+    as_swapchain.flipped = false;
+    pl_frame_from_swapchain(out, &as_swapchain);
+}
+
+// Renders one real frame into the generator's history instead of onto the
+// swapchain. Every step the normal path applies to a frame is applied here as
+// well, so a generated session tone maps, scales, hooks and fills its borders
+// exactly as it otherwise would. Only the destination differs.
+bool fg_decode_real(AVFrame *raw_frame,
+                    pl_vulkan vulkan,
+                    pl_swapchain placebo_swapchain,
+                    pl_renderer placebo_renderer)
+{
+    if (!g_fg || !raw_frame || !vulkan)
+        return false;
+
+    // plWaitToRender normally owns the acquire, but it cannot be relied on to
+    // have run. It no-ops until libplacebo has finished initialising, and the
+    // pacer only retries it after a frame was presented, so a session whose
+    // render thread starts before the renderer is ready reaches here having
+    // never acquired anything. render_avframe covers the same case for the
+    // normal path; this is that fallback.
+    //
+    // A failure to acquire is deliberately reported as success. It means the
+    // window is occluded, minimised or mid-resize, all of which pass, whereas
+    // the caller reads false as "the generator is broken" and puts the rest of
+    // the session back on real frames. Dropping the frame is what the normal
+    // path does here too.
+    if (!m_HasPendingSwapchainFrame) {
+        if (!pl_swapchain_start_frame(placebo_swapchain, &m_SwapchainFrame)) {
+            static int acquire_failures = 0;
+            if (acquire_failures++ % 120 == 0) {
+                LogCallbackFunction(nullptr, PL_LOG_WARN,
+                    "Frame generation could not acquire a swapchain image, dropping the frame");
+            }
+            return true;
+        }
+        m_HasPendingSwapchainFrame = true;
+    }
+
+    if (!m_SwapchainFrame.fbo) {
+        LogCallbackFunction(nullptr, PL_LOG_ERR,
+            "Frame generation got a swapchain frame without an image");
+        return false;
+    }
+
+    if (!fg_ensure(g_fg, m_SwapchainFrame.fbo->params.w, m_SwapchainFrame.fbo->params.h))
+        return false;
+
+    pl_tex dst = fg_write_target(g_fg);
+    if (!dst) {
+        LogCallbackFunction(nullptr, PL_LOG_ERR,
+            "Frame generation has no target to render the real frame into");
+        return false;
+    }
+
+    struct pl_frame placebo_frame = {0};
+    struct pl_avframe_params avparams = {
+        .frame = raw_frame,
+        .tex = placebo_tex_global,
+    };
+
+    if (!pl_map_avframe_ex(vulkan->gpu, &placebo_frame, &avparams)) {
+        LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to map AVFrame to Placebo frame!");
+        return false;
+    }
+    PlFrameUnmapper unmapper(vulkan->gpu, &placebo_frame);
+
+    if (!pl_color_space_equal(&placebo_frame.color, &m_LastColorspace)) {
+        m_LastColorspace = placebo_frame.color;
+        pl_swapchain_colorspace_hint(placebo_swapchain, &placebo_frame.color);
+    }
+
+    struct pl_frame target_frame = {0};
+    fg_frame_for_tex(&target_frame, dst);
+
+    apply_target_crop(&target_frame, &placebo_frame);
+
+    pl_render_params params = render_params;
+    const struct pl_hook *hook_chain[2] = {nullptr, nullptr};
+    apply_render_hooks(vulkan, &params, hook_chain);
+
+    const int ambient_mode = ambientMode.load(std::memory_order_relaxed);
+    if (ambient_mode != AMBIENT_MODE_OFF && renderingFormat.load(std::memory_order_relaxed) == 0) {
+        // Into the intermediate, not the swapchain: the copy at present time
+        // covers the whole image and would paint over bars drawn there.
+        if (ambient_fill_border(vulkan->gpu, ambient_mode, &placebo_frame,
+                                &target_frame, dst, false)) {
+            params.border = PL_CLEAR_SKIP;
+        }
+    } else {
+        ambient_note_inactive();
+    }
+
+    if (!pl_render_image(placebo_renderer, &placebo_frame, &target_frame, &params)) {
+        LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to render Placebo frame!");
+        return false;
+    }
+
+    // A screenshot is of what was streamed, so it comes from a real frame.
+    if (g_pending_screenshot) {
+        g_pending_screenshot = false;
+        std::string dir  = g_screenshot_dir;
+        std::string name = g_screenshot_name;
+        g_screenshot_dir.clear();
+        g_screenshot_name.clear();
+
+        if (!save_pl_frame_to_file(vulkan, placebo_renderer, &placebo_frame, dir, name))
+            LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to save screenshot during frame generation");
+    }
+
+    fg_commit(g_fg);
+    return true;
+}
+
+// Puts one finished frame, real or synthetic, on the acquired swapchain image.
+// Source and target share a colour space and a size, so this converts nothing.
+// The UI is drawn afterwards, never into the intermediate, so that it is not
+// warped by the optical flow and stays sharp on synthetic frames.
+//
+// Runs on the generator's own renderer rather than the session's. See
+// fg_present_renderer: a copy with no peak detection would otherwise reset the
+// HDR state the real frame measured, once for every frame put on screen.
+bool fg_present_tex(pl_tex src,
+                    pl_swapchain placebo_swapchain,
+                    struct ui *ui_instance,
+                    int width,
+                    int height)
+{
+    if (!src)
+        return false;
+
+    pl_renderer present_renderer = fg_present_renderer(g_fg);
+    if (!present_renderer)
+        return false;
+
+    // Same reason as in fg_decode_real: the acquire cannot be assumed to have
+    // happened, so take one here rather than silently dropping the frame.
+    if (!m_HasPendingSwapchainFrame) {
+        if (!pl_swapchain_start_frame(placebo_swapchain, &m_SwapchainFrame)) {
+            static int present_acquire_failures = 0;
+            if (present_acquire_failures++ % 120 == 0) {
+                LogCallbackFunction(nullptr, PL_LOG_WARN,
+                    "Frame generation could not acquire a swapchain image to present into");
+            }
+            return false;
+        }
+        m_HasPendingSwapchainFrame = true;
+    }
+
+    struct pl_frame target_frame = {0};
+    pl_frame_from_swapchain(&target_frame, &m_SwapchainFrame);
+
+    struct pl_frame src_frame = {0};
+    fg_frame_for_tex(&src_frame, src);
+
+    if (ui_instance)
+        render_ui(ui_instance, width, height);
+
+    pl_render_params params = pl_render_fast_params;
+    params.border = PL_CLEAR_SKIP;  // the copy already covers the whole target
+
+    bool rendered = pl_render_image(present_renderer, &src_frame, &target_frame, &params);
+    if (!rendered)
+        LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to present generated frame!");
+
+    if (rendered && ui_instance) {
+        if (!ui_draw(ui_instance, &m_SwapchainFrame))
+            LogCallbackFunction(nullptr, PL_LOG_ERR, "Could not draw UI!");
+    }
+
+    m_HasPendingSwapchainFrame = false;
+    if (!pl_swapchain_submit_frame(placebo_swapchain)) {
+        LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to submit Placebo frame!");
+        return false;
+    }
+
+    present_swapchain_frame(placebo_swapchain);
+    return rendered;
+}
+
 } // namespace
+
+// Frees the generator. Called before the gpu that owns its textures goes away.
+void fg_teardown()
+{
+    fg_destroy(&g_fg);
+    g_fg_gpu = nullptr;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plFgSetEnabled
+  (JNIEnv *env, jobject obj, jlong placebo_vulkan, jboolean enabled) {
+  if (!enabled) {
+      fg_teardown();
+      return JNI_TRUE;
+  }
+
+  pl_vulkan vulkan = reinterpret_cast<pl_vulkan>(placebo_vulkan);
+  if (!vulkan)
+      return JNI_FALSE;
+
+  if (g_fg) {
+      if (g_fg_gpu == vulkan->gpu)
+          return JNI_TRUE;
+
+      // Left behind by a session that skipped its teardown. That device was
+      // leaked rather than destroyed, since destroying it is what runs the
+      // teardown, so releasing the textures here is safe and reclaims them.
+      LogCallbackFunction(nullptr, PL_LOG_WARN,
+          "Frame generation state left over from a previous session, rebuilding it");
+      fg_teardown();
+  }
+
+  g_fg = fg_create(vulkan->gpu);
+  g_fg_gpu = g_fg ? vulkan->gpu : nullptr;
+  if (!g_fg) {
+      LogCallbackFunction(nullptr, PL_LOG_WARN,
+          "Frame generation is not available on this device, continuing without it");
+      return JNI_FALSE;
+  }
+  return JNI_TRUE;
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plFgDecodeRealFrame
+  (JNIEnv *env, jobject obj, jlong avframe, jlong placebo_vulkan, jlong swapchain, jlong renderer) {
+  return static_cast<jboolean>(fg_decode_real(
+      reinterpret_cast<AVFrame *>(avframe),
+      reinterpret_cast<pl_vulkan>(placebo_vulkan),
+      reinterpret_cast<pl_swapchain>(swapchain),
+      reinterpret_cast<pl_renderer>(renderer)));
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plFgPresentLatestReal
+  (JNIEnv *env, jobject obj, jlong swapchain, jlong renderer, jlong ui, jint width, jint height) {
+  if (!g_fg)
+      return JNI_FALSE;
+  return static_cast<jboolean>(fg_present_tex(
+      fg_latest(g_fg),
+      reinterpret_cast<pl_swapchain>(swapchain),
+      reinterpret_cast<struct ui *>(ui),
+      static_cast<int>(width),
+      static_cast<int>(height)));
+}
+
+extern "C"
+JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plFgRenderInterpolated
+  (JNIEnv *env, jobject obj, jlong swapchain, jlong renderer, jlong ui, jfloat phase, jint width, jint height) {
+  if (!g_fg || !fg_can_interpolate(g_fg))
+      return JNI_FALSE;
+
+  // Nothing has touched the swapchain image yet, so a failure here simply
+  // leaves it for the real frame the caller falls back to.
+  pl_tex synthetic = fg_interpolate(g_fg, static_cast<float>(phase));
+  if (!synthetic)
+      return JNI_FALSE;
+
+  return static_cast<jboolean>(fg_present_tex(
+      synthetic,
+      reinterpret_cast<pl_swapchain>(swapchain),
+      reinterpret_cast<struct ui *>(ui),
+      static_cast<int>(width),
+      static_cast<int>(height)));
+}
 
 extern "C"
 JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plRenderAvFrame

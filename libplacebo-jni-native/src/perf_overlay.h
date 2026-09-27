@@ -16,7 +16,10 @@
  * The width is fixed and never follows the text, which keeps the card from breathing while the numbers
  * change and lets java know where the x is without measuring a string. It is cut to the window only when
  * that is narrower than the card. It holds the longest line the app can produce, a 2160p HDR stream with
- * upscaling and the longest decoder name, which takes 839 of the 907 px left between the padding and the x.
+ * upscaling, the longest decoder name and the frame generation segment, which takes around 1080 of the
+ * 1199 px left between the padding and the x. The generation segment is what the earlier 907 px ran out
+ * on: macOS pairs the longest decoder name there is with a label that elides rather than clips, so the
+ * line lost its rate while the other renderers were cutting the last glyphs off it unnoticed.
  *
  * On the size: the card is drawn in framebuffer pixels while the JavaFX one is laid out in logical points,
  * so on a display running at 200% the JavaFX card came out twice the size of this one and the line was
@@ -34,7 +37,7 @@
 #define NK_PERF_SCALE (26.0f / 16.0f)
 
 /* the card, in framebuffer pixels, rounded where an edge or a hairline has to land on a whole one */
-const float perfCardWidth = 1008.0f;     /* 620 * NK_PERF_SCALE, to an even pixel so centring is exact */
+const float perfCardWidth = 1300.0f;     /* 800 * NK_PERF_SCALE, to an even pixel so centring is exact */
 const float perfCardFloorWidth = 390.0f; /* a window narrower than the card still gets one */
 const float perfCardSideMargin = 26.0f;  /* room kept left and right of it on such a window */
 const float perfCardTopMargin = 26.0f;

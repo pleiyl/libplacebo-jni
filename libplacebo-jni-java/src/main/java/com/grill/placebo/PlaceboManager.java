@@ -254,6 +254,23 @@ public class PlaceboManager {
     public native long plCreateSwapchain(long vk, long surface, int vkPresentModeKHR);
 
     /**
+     * Creates the swapchain for a caller that is taking its cadence from the swapchain itself, and
+     * returns the handle.
+     * <p>
+     * Identical to {@link #plCreateSwapchain(long, long, int)} but for allowing a second frame in
+     * flight. The present mode is still the caller's to choose and still has to be a blocking one for
+     * the cadence to exist at all; what the extra depth changes is only that the caller may begin the
+     * next frame before the GPU has finished the last, rather than running its work end to end against
+     * the refresh and dropping to a fraction of it as soon as the two together outlast one.
+     *
+     * @param vk               the vulkan device handle
+     * @param surface          the surface handle
+     * @param vkPresentModeKHR the presentation mode supported for a surface (must be either be a value from 0-3)
+     * @return the swapchain handle
+     */
+    public native long plCreateClockedSwapchain(long vk, long surface, int vkPresentModeKHR);
+
+    /**
      * Creates the swapchain with the best most suitable present mode and returns the handle
      *
      * @param vk           the vulkan device handle
@@ -262,6 +279,42 @@ public class PlaceboManager {
      * @return the swapchain handle
      */
     public native long plCreateSwapchainWithBestPresentMode(long vk, long surface, boolean vsyncEnabled);
+
+    /**
+     * Creates the swapchain with the most suitable present mode for the given pacing setup.
+     * <p>
+     * When {@code externallyPaced} is false this behaves exactly like
+     * {@link #plCreateSwapchainWithBestPresentMode(long, long, boolean)}.
+     * <p>
+     * When {@code externallyPaced} is true the caller drives presentation from its own
+     * vsync source, so a blocking present mode would pace the stream a second time and
+     * add a full refresh interval of latency. A non-blocking mode is selected instead:
+     * MAILBOX first when vsync is on, because it is the only one that is also tear-free,
+     * then IMMEDIATE, then FIFO. With vsync off IMMEDIATE is preferred over MAILBOX.
+     * <p>
+     * MAILBOX is optional in Vulkan and a Windows driver presenting through DXGI has no native
+     * equivalent to build it from, so a surface offering only IMMEDIATE, FIFO and FIFO_RELAXED is
+     * the common case rather than a fault. IMMEDIATE is taken there in preference to FIFO even
+     * though the setting says vsync, because an external pacer is already doing what vsync would:
+     * it wakes on the vblank and presents there, so frames land on the boundary by construction
+     * and the only thing FIFO adds is a second wait for a boundary just waited for. The guarantee
+     * is what is given up, costing a tear on the intervals the pacer misses.
+     * <p>
+     * The modes the surface reported are written to the log on every externally paced session, so
+     * that the mode chosen can be read against the list it was chosen from.
+     *
+     * @param vk              the vulkan device handle
+     * @param surface         the surface handle
+     * @param vsyncEnabled    true if vsync is enabled
+     * @param externallyPaced true when something is deciding the moment of each present as this is
+     *                        called, which is a stronger claim than the session having asked to pace.
+     *                        Everything the flag buys is paid for by giving up the swapchain's own
+     *                        vblank wait, so passing it for a pacer that is idle or failed to start
+     *                        buys a mode that only tears. A display with no spare vsync to put a
+     *                        generated frame on is idle for this purpose.
+     * @return the swapchain handle
+     */
+    public native long plCreateSwapchainForPacing(long vk, long surface, boolean vsyncEnabled, boolean externallyPaced);
 
     /**
      * Destroys and releases the swapchain
@@ -440,6 +493,69 @@ public class PlaceboManager {
 
 
     public native boolean plRenderUiOnly(long vk, long swapchain, long renderer, long ui, int width, int height);
+
+    /**
+     * Turns motion-compensated frame generation on or off.
+     * <p>
+     * Enabling allocates the generator's textures and compute pipelines. Disabling frees them.
+     * A session that never enables it allocates nothing and renders exactly as it always has.
+     * <p>
+     * The generation entry points below only do anything between a successful call with
+     * {@code enabled} true and the matching call with false.
+     *
+     * @param vk      the vulkan device handle
+     * @param enabled true to allocate the generator, false to free it
+     * @return true if the generator is available, false if this device cannot support it, in
+     * which case the caller must keep presenting real frames
+     */
+    public native boolean plFgSetEnabled(long vk, boolean enabled);
+
+    /**
+     * Renders one real frame into the generator's history without presenting it.
+     * <p>
+     * Requires a swapchain image to have been acquired by
+     * {@link #plWaitToRender(long, long, int, int)} first, which is what the intermediate takes
+     * its size and colour space from. The frame is tone mapped, scaled, hooked and given its
+     * ambient border exactly as {@link #plRenderAvFrameWithUi} would, only into an offscreen
+     * texture. The UI is deliberately not drawn here, so that it is never warped.
+     * <p>
+     * The AVFrame is borrowed for the duration of the call and must be freed by the caller.
+     *
+     * @param avframe   the handle to the avframe, borrowed for the duration of the call
+     * @param vk        the vulkan device handle
+     * @param swapchain the swapchain handle
+     * @param renderer  the renderer handle
+     * @return true if the frame entered the history, false if generation cannot continue
+     */
+    public native boolean plFgDecodeRealFrame(long avframe, long vk, long swapchain, long renderer);
+
+    /**
+     * Presents the newest real frame held by the generator, with the UI drawn on top.
+     *
+     * @param swapchain the swapchain handle
+     * @param renderer  the renderer handle
+     * @param ui        the ui handle
+     * @param width     the current window width
+     * @param height    the current window height
+     * @return true if a frame was presented
+     */
+    public native boolean plFgPresentLatestReal(long swapchain, long renderer, long ui, int width, int height);
+
+    /**
+     * Generates and presents one synthetic frame between the two most recent real frames.
+     * <p>
+     * Returning false leaves the acquired swapchain image untouched, so the caller can still
+     * present a real frame into it.
+     *
+     * @param swapchain the swapchain handle
+     * @param renderer  the renderer handle
+     * @param ui        the ui handle
+     * @param phase     where the synthetic frame sits, 0 being the older real frame and 1 the newer
+     * @param width     the current window width
+     * @param height    the current window height
+     * @return true if a synthetic frame was presented, false if nothing was
+     */
+    public native boolean plFgRenderInterpolated(long swapchain, long renderer, long ui, float phase, int width, int height);
 
     /**
      * Cleanup swapchain context after rendering

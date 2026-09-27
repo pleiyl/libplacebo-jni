@@ -71,9 +71,15 @@ jobs:
           repository: 'mm2/Little-CMS'
           path: 'Little-CMS'
 
+      # v1.3.0 or newer is required. Up to and including v1.2.11, MVKSwapchain::setHDRMetadataEXT
+      # released the three autoreleased objects it builds the CAEDRMetadata from, and the file
+      # carried no @autoreleasepool, so those over-released objects stayed in the calling thread's
+      # top-level pool. libplacebo reaches that function through pl_swapchain_colorspace_hint
+      # whenever a frame carries HDR mastering metadata, so an HDR session left dangling entries in
+      # the render thread's pool and crashed in objc_release when that thread exited at teardown.
       - name: Download and extract MoltenVK
         run: |
-          curl -LO https://github.com/KhronosGroup/MoltenVK/releases/download/v1.2.8/MoltenVK-macos.tar
+          curl -LO https://github.com/KhronosGroup/MoltenVK/releases/download/v1.3.0/MoltenVK-macos.tar
           tar -xvf MoltenVK-macos.tar
           echo "MOLTENVK_LIB_PATH=${{ github.workspace }}/MoltenVK/MoltenVK/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a" >> $GITHUB_ENV
           echo "MOLTENVK_INCLUDE_DIR=${{ github.workspace }}/MoltenVK/MoltenVK/include" >> $GITHUB_ENV
@@ -82,14 +88,16 @@ jobs:
       # MoltenVK supplies the implementation. The deployment target has to match
       # CMAKE_OSX_DEPLOYMENT_TARGET below so libplacebo.a and the dylib agree.
       #
-      # MoltenVK's include directory must stay out of CFLAGS/CXXFLAGS. It carries a
-      # copy of the Vulkan headers at 1.3.280, and meson puts the -I flags it takes
-      # from the environment ahead of the ones a dependency contributes. libplacebo
-      # probes for VK_VERSION_1_4 to decide whether it builds its Vulkan backend, so
-      # with MoltenVK first on the search path that probe reads the 1.3 headers,
-      # fails, and the library silently ends up with src/vulkan/stubs.c. The dylib
-      # then links and loads fine but every pl_vk_inst_create returns NULL. The JNI
-      # build below gets the MoltenVK headers through -DMOLTENVK_INCLUDE instead.
+      # MoltenVK's include directory must stay out of CFLAGS/CXXFLAGS, so that libplacebo
+      # compiles against exactly the headers it vendors. Meson puts the -I flags it takes
+      # from the environment ahead of the ones a dependency contributes, so anything here
+      # wins over 3rdparty/Vulkan-Headers. That bit once: MoltenVK v1.2.8 carried Vulkan
+      # 1.3.280, libplacebo probes for VK_VERSION_1_4 to decide whether it builds its
+      # Vulkan backend, and reading the 1.3 headers failed that probe and silently left the
+      # library with src/vulkan/stubs.c. The dylib then linked and loaded fine but every
+      # pl_vk_inst_create returned NULL. v1.3.0 ships 1.4.313 and would pass the probe, but
+      # the two header sets still have no reason to be mixed. The JNI build below gets the
+      # MoltenVK headers through -DMOLTENVK_INCLUDE instead.
       #
       # PKG_CONFIG_PATH points libplacebo at the prebuilt shaderc in libs/. It needs
       # a SPIR-V compiler to translate its shaders, and finds one over pkg-config.
