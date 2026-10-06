@@ -121,6 +121,18 @@ public class PlaceboManager {
     public native long plVulkanCreateForBestDevice(long plLog, long vkInst, long surface, int decoder, boolean hdr, boolean hwAccelBackend);
 
     /**
+     * Which adapter the video decoder should be told to decode on, counted in the order FFmpeg counts in.
+     * <p>
+     * FFmpeg reads the device string of a D3D11VA or DXVA2 context as an adapter index, and without one it
+     * takes the default adapter, which on a machine with two GPUs is the integrated one no matter which GPU
+     * renders. This names the adapter Windows itself calls the high performance one, which is also the one
+     * the Direct3D renderers ask DXGI for and the one a Vulkan device is chosen to match.
+     *
+     * @return the adapter index, or -1 when there is nothing to say, which is every platform but Windows
+     */
+    public native int plPreferredAdapterIndex();
+
+    /**
      * Init the vulkan decoding queue
      *
      * @param vk the vulkan device handle

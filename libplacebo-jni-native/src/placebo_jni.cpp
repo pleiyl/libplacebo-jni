@@ -22,6 +22,9 @@
 
 #ifdef _WIN32
     #include <windows.h>
+    // Only to ask Windows which adapter it calls the high performance one, so the Vulkan device can be
+    // the same GPU the Direct3D renderers and the video decoder use.
+    #include <dxgi1_6.h>
 #elif defined(__APPLE__)
   // Nothing for now
 #else
@@ -691,6 +694,8 @@ struct {
     PFN_vkGetPhysicalDeviceProperties vkGetPhysicalDeviceProperties;
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR vkGetPhysicalDeviceSurfaceSupportKHR;
     PFN_vkEnumerateDeviceExtensionProperties vkEnumerateDeviceExtensionProperties;
+    /** Optional: only used to read the LUID of a device, and only Windows has one to read. */
+    PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2;
 
 } vk_funcs;
 
@@ -824,6 +829,116 @@ bool isPresentModeSupportedByPhysicalDevice(VkPhysicalDevice device, VkPresentMo
 
     return false;
 }
+
+#ifdef _WIN32
+/**
+ * The adapter Windows hands out when it is asked for performance, which on a laptop with two GPUs is the
+ * discrete one. It is the same adapter the Direct3D renderers ask DXGI for and the same one the video
+ * decoder is pinned to, so reading it here is what lets all three end up on one GPU.
+ *
+ * @param outLuid the adapter's LUID, which is what a Vulkan device can be recognised by
+ * @param outIndex its place in the order DXGI enumerates adapters in by default, which is the order
+ *                 FFmpeg counts in when it is told which adapter to decode on
+ * @return whether Windows named one
+ */
+static bool preferredAdapter(LUID* outLuid, int* outIndex) {
+    // Neither the interface ids nor the factory may leave a name behind for the linker to resolve.
+    // libplacebo is linked as one static archive ahead of everything else and its Direct3D 11 backend
+    // defines the DXGI ids itself, because src/d3d11/gpu.c includes initguid.h, so an id left open here
+    // pulls that backend into the link and with it a SPIRV-Cross dependency this library does not carry.
+    // __uuidof is answered inside the headers, and the factory is fetched the way libplacebo fetches it
+    // in src/d3d11/context.c.
+    using CreateFactoryFunction = HRESULT (WINAPI*)(REFIID, void**);
+    // System32 only, so the name cannot be answered by a planted library, and kept loaded because this is
+    // a system library the process already holds for its renderers.
+    static const HMODULE dxgiModule = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!dxgiModule) {
+        return false;
+    }
+    static const CreateFactoryFunction createFactory = reinterpret_cast<CreateFactoryFunction>(
+            reinterpret_cast<void*>(GetProcAddress(dxgiModule, "CreateDXGIFactory1")));
+    if (!createFactory) {
+        return false;
+    }
+
+    IDXGIFactory1* factory1 = nullptr;
+    if (FAILED(createFactory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory1))) || !factory1) {
+        return false;
+    }
+
+    LUID luid{};
+    bool found = false;
+#ifdef __IDXGIFactory6_INTERFACE_DEFINED__
+    IDXGIFactory6* factory6 = nullptr;
+    if (SUCCEEDED(factory1->QueryInterface(__uuidof(IDXGIFactory6),
+                                           reinterpret_cast<void**>(&factory6))) && factory6) {
+        for (UINT i = 0; !found; ++i) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (FAILED(factory6->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                            __uuidof(IDXGIAdapter1),
+                                                            reinterpret_cast<void**>(&adapter))) || !adapter) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                luid = desc.AdapterLuid;
+                found = true;
+            }
+            adapter->Release();
+        }
+        factory6->Release();
+    }
+#endif
+
+    // The index has to come from the default order even though the adapter came from the preferred one
+    int index = -1;
+    if (found && outIndex != nullptr) {
+        for (UINT i = 0; index < 0; ++i) {
+            IDXGIAdapter1* adapter = nullptr;
+            if (FAILED(factory1->EnumAdapters1(i, &adapter)) || !adapter) {
+                break;
+            }
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))
+                    && desc.AdapterLuid.LowPart == luid.LowPart
+                    && desc.AdapterLuid.HighPart == luid.HighPart) {
+                index = static_cast<int>(i);
+            }
+            adapter->Release();
+        }
+    }
+    factory1->Release();
+
+    if (!found) {
+        return false;
+    }
+    if (outLuid != nullptr) {
+        *outLuid = luid;
+    }
+    if (outIndex != nullptr) {
+        *outIndex = index;
+    }
+    return true;
+}
+
+/** Whether this Vulkan device is the adapter behind that LUID. */
+static bool isDeviceWithLuid(VkPhysicalDevice device, const LUID& luid) {
+    if (!vk_funcs.vkGetPhysicalDeviceProperties2) {
+        return false;
+    }
+    VkPhysicalDeviceIDProperties idProperties{};
+    idProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &idProperties;
+    vk_funcs.vkGetPhysicalDeviceProperties2(device, &properties);
+    if (!idProperties.deviceLUIDValid) {
+        return false;
+    }
+    static_assert(VK_LUID_SIZE == sizeof(LUID), "a Vulkan LUID is the LUID Windows hands out");
+    return std::memcmp(idProperties.deviceLUID, &luid, VK_LUID_SIZE) == 0;
+}
+#endif
 
 bool tryInitializeDevice(pl_log log,
                        pl_vk_inst instance,
@@ -1121,11 +1236,31 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plVulkanCreateForB
 
   std::set<uint32_t> devicesTried;
   VkPhysicalDeviceProperties deviceProps;
+  pl_vulkan placebo_vulkan = nullptr;
+
+#ifdef _WIN32
+  // First of all on Windows, the adapter Windows itself calls the high performance one, so that the
+  // renderer, the decoder and the Direct3D backends are all on one GPU.
+  LUID preferredLuid{};
+  if (preferredAdapter(&preferredLuid, nullptr)) {
+      for (uint32_t i = 0; i < physicalDeviceCount; i++) {
+          if (!isDeviceWithLuid(physicalDevices[i], preferredLuid)) {
+              continue;
+          }
+          vk_funcs.vkGetPhysicalDeviceProperties(physicalDevices[i], &deviceProps);
+          if (tryInitializeDevice(log, instance, physicalDevices[i], &deviceProps, vkSurfaceKHR, decoderType, hdr, hwAccelBackend, placebo_vulkan)) {
+              return reinterpret_cast<jlong>(placebo_vulkan);
+          }
+          // It was named and turned out unusable, so everything below gets its turn as before
+          devicesTried.emplace(i);
+          break;
+      }
+  }
+#endif
 
   vk_funcs.vkGetPhysicalDeviceProperties(physicalDevices[0], &deviceProps);
 
-  pl_vulkan placebo_vulkan = nullptr;
-  if (tryInitializeDevice(log, instance, physicalDevices[0], &deviceProps, vkSurfaceKHR, decoderType, hdr, hwAccelBackend, placebo_vulkan)) {
+  if (devicesTried.find(0) == devicesTried.end() && tryInitializeDevice(log, instance, physicalDevices[0], &deviceProps, vkSurfaceKHR, decoderType, hdr, hwAccelBackend, placebo_vulkan)) {
       return reinterpret_cast<jlong>(placebo_vulkan);
   }
   devicesTried.emplace(0);
@@ -1181,6 +1316,27 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plVulkanCreateForB
   }
 
   return 0;
+}
+
+/**
+ * Which adapter the video decoder should be told to decode on, counted in the order FFmpeg counts in.
+ * <p>
+ * FFmpeg reads the device string of a D3D11VA or DXVA2 context as an adapter index, and left without one
+ * it takes the default adapter, which on a laptop with two GPUs is the integrated one no matter which GPU
+ * renders. -1 when there is nothing to say, which every platform but Windows answers.
+ */
+extern "C"
+JNIEXPORT jint JNICALL Java_com_grill_placebo_PlaceboManager_plPreferredAdapterIndex
+  (JNIEnv *env, jobject obj) {
+#ifdef _WIN32
+  int index = -1;
+  if (!preferredAdapter(nullptr, &index)) {
+      return -1;
+  }
+  return static_cast<jint>(index);
+#else
+  return -1;
+#endif
 }
 
 extern "C"
@@ -1355,6 +1511,11 @@ JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plInitFunctionP
       LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to resolve vkGetPhysicalDeviceProperties!");
       return static_cast<jboolean>(false);
   }
+
+  // Not checked, and the only caller treats it as absent when it is: reading the LUID of a device is
+  // how the adapter Windows prefers is recognised again, and every other platform does without it.
+  vk_funcs.vkGetPhysicalDeviceProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+             instance->get_proc_addr(instance->instance, "vkGetPhysicalDeviceProperties2"));
 
   vk_funcs.vkGetPhysicalDeviceSurfaceSupportKHR = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(
              instance->get_proc_addr(instance->instance, "vkGetPhysicalDeviceSurfaceSupportKHR"));
@@ -3866,7 +4027,10 @@ void render_ui(struct ui *ui, int width, int height) {
 
       // **** Touchpad
 
-      if(globalUiState.touchpadPressed) {
+      // Only while a finger is down on it, and only when it is a touchpad this session shows at all. The
+      // setting that hides it arrives as showTouchpad, while the press flag stays set either way because
+      // the java side routes the finger by it, so the press alone must not put anything on screen.
+      if(globalUiState.showTouchpad && globalUiState.touchpadPressed) {
           ctx->style.button.normal = nk_style_item_color(touchpad_white_background_color_alpha);
           ctx->style.button.hover = nk_style_item_color(touchpad_white_background_color_alpha);
           ctx->style.button.active = nk_style_item_color(touchpad_white_background_color_alpha);
