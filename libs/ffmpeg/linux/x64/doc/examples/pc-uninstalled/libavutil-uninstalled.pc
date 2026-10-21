@@ -5,7 +5,7 @@ includedir=${pcfiledir}/../../..
 
 Name: libavutil
 Description: FFmpeg utility library
-Version: 60.26.102
+Version: 60.26.103
 Requires: 
 Conflicts:
 Libs: -L${libdir} -Wl,-rpath,${libdir} -lavutil -lva-drm -lva -lva-x11 -lva -lm -ldrm -lva -latomic -pthread -lX11 -ldl

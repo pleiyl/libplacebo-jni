@@ -5,8 +5,8 @@ includedir=/usr/local/include
 
 Name: libavcodec
 Description: FFmpeg codec library
-Version: 62.28.102
-Requires: libavutil >= 60.26.102
+Version: 62.28.103
+Requires: libavutil >= 60.26.103
 Requires.private: 
 Conflicts:
 Libs: -L${libdir}  -lavcodec -pthread -lm -lz -framework VideoToolbox -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreServices

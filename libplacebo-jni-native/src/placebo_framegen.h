@@ -3,9 +3,11 @@
 // Motion-compensated frame generation for the libplacebo Vulkan backend.
 //
 // This is a clean-room port of the optical flow used by the Android Vulkan
-// renderer and the Windows D3D11 renderer: a three level dense inverse search
-// pyramid (in the spirit of Kroeger et al., ECCV 2016) followed by a symmetric
-// warp with an occlusion-weighted fallback to a plain cross-dissolve.
+// renderer and the Windows D3D11/D3D12 and macOS Metal renderers: a dense
+// inverse search pyramid (in the spirit of Kroeger et al., ECCV 2016) deep
+// enough for its coarsest level to be a few dozen texels wide, a median and
+// agreement pass over the finest field, and a symmetric warp with an
+// occlusion-weighted fallback to a plain cross-dissolve.
 //
 // Everything runs through libplacebo's own `pl_dispatch` rather than raw
 // Vulkan, so texture allocation, descriptor management, pipeline caching and

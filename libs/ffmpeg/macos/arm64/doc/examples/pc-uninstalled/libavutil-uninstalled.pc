@@ -5,7 +5,7 @@ includedir=${pcfiledir}/../../..
 
 Name: libavutil
 Description: FFmpeg utility library
-Version: 60.26.102
+Version: 60.26.103
 Requires: 
 Conflicts:
 Libs: -L${libdir} -Wl,-rpath,${libdir} -lavutil -lm -lz -framework VideoToolbox -pthread -L/opt/homebrew/Cellar/libx11/1.8.13/lib -lX11 -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreServices

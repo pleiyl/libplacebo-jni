@@ -48,6 +48,7 @@
     #include <vulkan/vulkan_win32.h>
 #elif defined(__APPLE__)
     #include <vulkan/vulkan_metal.h>
+    #include <MoltenVK/mvk_deprecated_api.h>
 #else
     #include <vulkan/vulkan_xcb.h>
     #include <vulkan/vulkan_wayland.h>
@@ -1135,7 +1136,38 @@ Java_com_grill_placebo_PlaceboManager_plLogDestroy(JNIEnv *env, jobject /*obj*/,
     g_vm = nullptr;
 }
 
+#ifdef __APPLE__
+// MoltenVK 1.3.0 turned MTLHeap placement on by default for every non-AMD GPU that
+// reports MTLGPUFamilyMac2, but some of those drivers reject MTLHeapTypePlacement
+// (GeForce GT 750M on macOS 12), and Metal then aborts inside the first
+// vkAllocateMemory. Up to 1.2.x it was off by default. MoltenVK fixes the Metal
+// features of each physical device when the instance is created, so this has to run
+// before pl_vk_inst_create. An explicit MVK_CONFIG_USE_MTLHEAP in the environment wins.
+static void disableMoltenVKPlacementHeaps() {
+  if (std::getenv("MVK_CONFIG_USE_MTLHEAP")) {
+      return;
+  }
+
+  MVKConfiguration config;
+  size_t configSize = sizeof(config);
+  if (vkGetMoltenVKConfigurationMVK(VK_NULL_HANDLE, &config, &configSize) != VK_SUCCESS ||
+      config.useMTLHeap == MVK_CONFIG_USE_MTLHEAP_NEVER) {
+      return;
+  }
+
+  config.useMTLHeap = MVK_CONFIG_USE_MTLHEAP_NEVER;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  vkSetMoltenVKConfigurationMVK(VK_NULL_HANDLE, &config, &configSize);
+#pragma clang diagnostic pop
+}
+#endif
+
 JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plVkInstCreate(JNIEnv *env, jobject obj, jlong placebo_log, jint windowingSystemType) {
+  #ifdef __APPLE__
+      disableMoltenVKPlacementHeaps();
+  #endif
+
   const char *vk_exts[2];  // Array to hold Vulkan extensions
   vk_exts[0] = VK_KHR_SURFACE_EXTENSION_NAME;
 
@@ -1696,6 +1728,11 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchain
   return reinterpret_cast<jlong>(placebo_swapchain);
 }
 
+// The swapchain made two frames deep, if there is one. A present into it can
+// return while the frame just submitted is still on the GPU, which decides what
+// a render may hand to libplacebo, see map_source_for().
+std::atomic<pl_swapchain> g_deep_swapchain{nullptr};
+
 extern "C"
 JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateClockedSwapchain
   (JNIEnv *env, jobject obj, jlong placebo_vulkan, jlong surface, jint vkPresentModeKHR) {
@@ -1729,6 +1766,8 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateClockedSwa
        + " two frames deep (clocked by the swapchain)").c_str());
 
   pl_swapchain placebo_swapchain = pl_vulkan_create_swapchain(vulkan, &swapchain_params);
+  if (placebo_swapchain)
+      g_deep_swapchain.store(placebo_swapchain);
   return reinterpret_cast<jlong>(placebo_swapchain);
 }
 
@@ -1808,46 +1847,43 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainF
   // schedule the pacer just computed. MAILBOX returns immediately and lets the
   // newest image replace whatever is queued, which is the same contract the
   // D3D11 backend gets from FLIP_DISCARD with a sync interval of 0.
+  //
+  // The vsync setting is not asked. A session generating frames never tears:
+  // the pacer presents on the blank already, so all a tearing mode adds is a
+  // tear line through the synthetic frame, which finishes later in the refresh
+  // than the real one and so tears further down the screen. Turning vsync off
+  // keeps its meaning for every session that is not generating, none of which
+  // reaches this function.
+  const std::string vsync_setting = vsync ? "on" : "off, not applied while generating";
   VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
-  if (vsync) {
-      if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_MAILBOX_KHR, vkSurfaceKHR)) {
-          LogCallbackFunction(nullptr, PL_LOG_INFO,
-              "Using VK_PRESENT_MODE_MAILBOX_KHR present mode (V-Sync on, externally paced)");
-          present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-      } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR)) {
-          // MAILBOX is optional and a Windows driver presenting through DXGI has nothing native to
-          // build it out of, so a surface without it is the common case rather than the exception.
-          // That left FIFO, which double-paces: measured against a 60 fps stream doubled to 120,
-          // it held a frame past its vsync on a fifth of the intervals and presented twice inside
-          // one on an eighth more, where IMMEDIATE cut both by roughly a third.
-          //
-          // Reaching for a tearing mode while the setting says V-Sync on needs justifying, and the
-          // justification is that the pacer is already doing what V-Sync would. It wakes on the
-          // vblank and presents there, so frames land at the boundary by construction rather than
-          // because the swapchain forced them to; IMMEDIATE only removes a second wait for a
-          // boundary that has just been waited for. What it gives up is the guarantee, which costs
-          // a tear on the intervals the pacer does not hit squarely. Without frame generation none
-          // of this applies and nothing here is reached, because only that path asks to be paced
-          // externally at all.
-          LogCallbackFunction(nullptr, PL_LOG_INFO,
-              "MAILBOX unavailable, using VK_PRESENT_MODE_IMMEDIATE_KHR (V-Sync on, externally paced)");
-          present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-      } else {
-          // Correct but double-paced, and the only mode a surface must offer.
-          LogCallbackFunction(nullptr, PL_LOG_INFO,
-              "Neither MAILBOX nor IMMEDIATE available, falling back to VK_PRESENT_MODE_FIFO_KHR (V-Sync on, externally paced)");
-      }
-  } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR)) {
+  if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_MAILBOX_KHR, vkSurfaceKHR)) {
       LogCallbackFunction(nullptr, PL_LOG_INFO,
-          "Using VK_PRESENT_MODE_IMMEDIATE_KHR present mode (V-Sync off, externally paced)");
-      present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-  } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_MAILBOX_KHR, vkSurfaceKHR)) {
-      LogCallbackFunction(nullptr, PL_LOG_INFO,
-          "Immediate unavailable, using VK_PRESENT_MODE_MAILBOX_KHR (V-Sync off, externally paced)");
+          ("Using VK_PRESENT_MODE_MAILBOX_KHR present mode (externally paced, V-Sync setting "
+              + vsync_setting + ")").c_str());
       present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
-  } else {
+  } else if (isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR)) {
+      // MAILBOX is optional and a Windows driver presenting through DXGI has nothing native to
+      // build it out of, so a surface without it is the common case rather than the exception.
+      // That left FIFO, which double-paces: measured against a 60 fps stream doubled to 120,
+      // it held a frame past its vsync on a fifth of the intervals and presented twice inside
+      // one on an eighth more, where IMMEDIATE cut both by roughly a third.
+      //
+      // Reaching for a tearing mode needs justifying, and the justification is that the pacer is
+      // already doing what V-Sync would. It wakes on the vblank and presents there, so frames
+      // land at the boundary by construction rather than because the swapchain forced them to;
+      // IMMEDIATE only removes a second wait for a boundary that has just been waited for. What
+      // it gives up is the guarantee, which costs a tear on the intervals the pacer does not hit
+      // squarely. Without frame generation none of this applies and nothing here is reached,
+      // because only that path asks to be paced externally at all.
       LogCallbackFunction(nullptr, PL_LOG_INFO,
-          "Using VK_PRESENT_MODE_FIFO_KHR present mode (V-Sync off, externally paced)");
+          ("MAILBOX unavailable, using VK_PRESENT_MODE_IMMEDIATE_KHR (externally paced, V-Sync setting "
+              + vsync_setting + ")").c_str());
+      present_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+  } else {
+      // Correct but double-paced, and the only mode a surface must offer.
+      LogCallbackFunction(nullptr, PL_LOG_INFO,
+          ("Neither MAILBOX nor IMMEDIATE available, falling back to VK_PRESENT_MODE_FIFO_KHR (externally paced, V-Sync setting "
+              + vsync_setting + ")").c_str());
   }
 
   // libplacebo asks for swapchain_depth + 1 images, and MAILBOX needs three to
@@ -1863,6 +1899,8 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainF
   };
 
   pl_swapchain placebo_swapchain = pl_vulkan_create_swapchain(vulkan, &swapchain_params);
+  if (placebo_swapchain)
+      g_deep_swapchain.store(placebo_swapchain);
   return reinterpret_cast<jlong>(placebo_swapchain);
 }
 
@@ -1924,6 +1962,8 @@ extern "C"
 JNIEXPORT void JNICALL Java_com_grill_placebo_PlaceboManager_plDestroySwapchain
   (JNIEnv *env, jobject obj, jlong swapchain) {
   pl_swapchain placebo_swapchain = reinterpret_cast<pl_swapchain>(swapchain);
+  pl_swapchain deep = placebo_swapchain;
+  g_deep_swapchain.compare_exchange_strong(deep, nullptr);
   pl_swapchain_destroy(&placebo_swapchain);
 }
 
@@ -2146,7 +2186,8 @@ JNIEXPORT void JNICALL Java_com_grill_placebo_PlaceboManager_plSetLightBarColor
   lightBarArgb.store(static_cast<unsigned int>(argb), std::memory_order_relaxed);
 }
 
-// AVFrame ownership contract for plRenderAvFrame and plRenderAvFrameWithUi:
+// AVFrame ownership contract for plRenderAvFrame, plRenderAvFrameWithUi and
+// plFgDecodeRealFrame:
 //
 //   The caller keeps ownership and frees the frame itself once the call has
 //   returned. These functions borrow it for the duration of the call only and
@@ -2160,12 +2201,18 @@ JNIEXPORT void JNICALL Java_com_grill_placebo_PlaceboManager_plSetLightBarColor
 // RtlFreeHeap and the process dies within a few frames. Linux and macOS have a
 // single process allocator and only survive it by luck.
 //
-// Freeing after the call returns is safe: pl_map_avframe_ex() takes its own
-// av_frame_clone() and pl_unmap_avframe() releases it before we return, so
-// nothing of ours outlives the call. It also keeps the caller's reference alive
-// across the whole call, which guarantees the clone can never drop the last
-// reference to a buffer and free an AVBufferRef that the caller's FFmpeg
-// allocated.
+// Freeing after the call returns is safe as long as nothing of ours outlives
+// the call. pl_map_avframe_ex() takes its own av_frame_clone() and
+// pl_unmap_avframe() releases it before we return, while the caller's reference
+// keeps the buffers alive, so that clone can never drop the last reference to a
+// buffer and free an AVBufferRef that the caller's FFmpeg allocated.
+//
+// A frame in system memory adds a clone per plane for its upload, released
+// only once the GPU has finished copying it, and so possibly after the caller
+// has freed the frame. A present into a swapchain one frame deep waits for
+// that before returning. The generator's decode and a present into a deeper
+// swapchain do not, so on Windows they map a copy this library made instead,
+// see map_source_for().
 namespace {
 
 // Unmaps the mapped pl_frame on scope exit.
@@ -2179,6 +2226,64 @@ struct PlFrameUnmapper {
     PlFrameUnmapper(const PlFrameUnmapper &) = delete;
     PlFrameUnmapper &operator=(const PlFrameUnmapper &) = delete;
 };
+
+// Frees, on scope exit, a frame this library's FFmpeg allocated. Declared
+// before the PlFrameUnmapper of a frame mapped from it, so that it runs after.
+struct OwnedAvFrame {
+    AVFrame *frame = nullptr;
+
+    OwnedAvFrame() = default;
+    ~OwnedAvFrame() { av_frame_free(&frame); }
+
+    OwnedAvFrame(const OwnedAvFrame &) = delete;
+    OwnedAvFrame &operator=(const OwnedAvFrame &) = delete;
+};
+
+#ifdef _WIN32
+// Whether pl_map_avframe_ex() uploads `frame`, as opposed to importing it.
+bool is_uploaded(const AVFrame *frame)
+{
+    switch (frame->format) {
+        case AV_PIX_FMT_DRM_PRIME:
+        case AV_PIX_FMT_VAAPI:
+        case AV_PIX_FMT_VULKAN:
+            return false;
+        default:
+            return frame->hw_frames_ctx == nullptr;
+    }
+}
+#endif
+
+// The frame to hand pl_map_avframe_ex() in a call that can return before the
+// GPU has finished with it: `raw_frame` itself, or on Windows, when it is
+// uploaded, a copy held in `own`. Null when that copy could not be made.
+const AVFrame *map_source_for(const AVFrame *raw_frame, OwnedAvFrame &own)
+{
+#ifdef _WIN32
+    if (!is_uploaded(raw_frame))
+        return raw_frame;
+
+    own.frame = av_frame_alloc();
+    if (!own.frame)
+        return nullptr;
+    own.frame->format = raw_frame->format;
+    own.frame->width  = raw_frame->width;
+    own.frame->height = raw_frame->height;
+    if (av_frame_get_buffer(own.frame, 0) < 0
+        || av_frame_copy(own.frame, raw_frame) < 0
+        || av_frame_copy_props(own.frame, raw_frame) < 0)
+        return nullptr;
+
+    // The only thing the props share with the caller's frame. Nothing here
+    // reads it, and dropped while the caller still holds it, it cannot be the
+    // last reference.
+    av_buffer_unref(&own.frame->opaque_ref);
+    return own.frame;
+#else
+    (void) own;
+    return raw_frame;
+#endif
+}
 
 void apply_target_crop(struct pl_frame *target_frame, const struct pl_frame *source_frame)
 {
@@ -2862,9 +2967,19 @@ bool render_avframe(AVFrame *raw_frame,
     if (m_using_wait_for_rendering && !m_HasPendingSwapchainFrame)
         return false;
 
+    OwnedAvFrame own;
+    const AVFrame *source = raw_frame;
+    if (placebo_swapchain && placebo_swapchain == g_deep_swapchain.load(std::memory_order_relaxed)) {
+        source = map_source_for(raw_frame, own);
+        if (!source) {
+            LogCallbackFunction(nullptr, PL_LOG_ERR, "Failed to copy AVFrame for upload!");
+            return false;
+        }
+    }
+
     struct pl_frame placebo_frame = {0};
     struct pl_avframe_params avparams = {
-        .frame = raw_frame,
+        .frame = source,
         .tex = placebo_tex_global,
     };
 
@@ -3031,9 +3146,18 @@ bool fg_decode_real(AVFrame *raw_frame,
         return false;
     }
 
+    // Nothing in this call waits for the upload, see map_source_for().
+    OwnedAvFrame own;
+    const AVFrame *source = map_source_for(raw_frame, own);
+    if (!source) {
+        LogCallbackFunction(nullptr, PL_LOG_ERR,
+            "Frame generation could not copy the frame for upload");
+        return false;
+    }
+
     struct pl_frame placebo_frame = {0};
     struct pl_avframe_params avparams = {
-        .frame = raw_frame,
+        .frame = source,
         .tex = placebo_tex_global,
     };
 

@@ -6,7 +6,7 @@
 #define CONFIG_THIS_YEAR 2026
 #define FFMPEG_DATADIR "/usr/local/share/ffmpeg"
 #define AVCONV_DATADIR "/usr/local/share/ffmpeg"
-#define CC_IDENT "gcc 16.1.0 (Rev6, Built by MSYS2 project)"
+#define CC_IDENT "gcc 16.2.0 (Rev5, Built by MSYS2 project)"
 #define OS_NAME mingw32
 #define EXTERN_PREFIX "_"
 #define EXTERN_ASM _
@@ -405,6 +405,7 @@
 #define HAVE_SYMVER_ASM_LABEL 1
 #define HAVE_SYMVER_GNU_ASM 0
 #define HAVE_VFP_ARGS 0
+#define HAVE_X86_32_7REGS 1
 #define HAVE_XFORM_ASM 0
 #define HAVE_XMM_CLOBBERS 1
 #define HAVE_DPI_AWARENESS_CONTEXT 1

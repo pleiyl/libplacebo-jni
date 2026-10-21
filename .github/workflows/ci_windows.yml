@@ -37,16 +37,17 @@ jobs:
             arch: 64bit
             archValue: 64
             archAltValue: x64
+            glslang: true
             extra_packages: >
               mingw-w64-ucrt-x86_64-spirv-tools
               mingw-w64-ucrt-x86_64-spirv-cross
-              mingw-w64-ucrt-x86_64-glslang
               mingw-w64-ucrt-x86_64-lcms2
           - sys: MINGW32
             env: i686
             arch: 32bit
             archValue: 32
             archAltValue: x32
+            glslang: false
             extra_packages: ""
 
     steps:
@@ -180,13 +181,43 @@ jobs:
         working-directory: ./libplacebo-jni-native/3rdparty/libplacebo
         run: git apply ../no_internally_synchronized_queues.patch
 
+      # libplacebo talks to glslang through C++ structs whose layout changes
+      # between glslang releases, so it has to be compiled against the headers
+      # of the glslang the DLL links (libs/shaderc), never MSYS2's: a mismatch
+      # still builds and loads, then crashes compiling the first shader.
+      # glslang is pinned to enabled so a missing one is a configure error.
+      # The 32-bit build has no SPIR-V compiler.
       - name: Build libplacebo
         #if: env.BUILD_LIBPLACEBO == 'true'
         working-directory: ./libplacebo-jni-native/3rdparty/libplacebo
         run: |
-          meson setup build --buildtype release --default-library=static -Ddemos=false -Dprefix=$PWD/install
+          GLSLANG_OPTIONS=""
+          if [ "${{ matrix.glslang }}" = "true" ]; then
+            GLSLANG_DIR=$(cygpath -m "${{github.workspace}}/libs/shaderc/windows/${{ matrix.archAltValue }}")
+            # libplacebo looks for some glslang libraries only on the compiler's
+            # own search path, which -L does not extend.
+            export LIBRARY_PATH="$GLSLANG_DIR/lib"
+            GLSLANG_OPTIONS="-Dglslang=enabled -Dshaderc=disabled -Dc_args=-I$GLSLANG_DIR/include -Dcpp_args=-I$GLSLANG_DIR/include"
+          fi
+          meson setup build --buildtype release --default-library=static -Ddemos=false -Dprefix=$PWD/install $GLSLANG_OPTIONS
           meson compile -vC build
           meson install -C build
+        shell: msys2 {0}
+
+      # ninja records every header the compiler opened, so this catches any
+      # glslang header that did not come from libs/shaderc.
+      - name: Verify libplacebo's glslang headers
+        if: matrix.glslang
+        working-directory: ./libplacebo-jni-native/3rdparty/libplacebo
+        run: |
+          GLSLANG_INCLUDE="libs/shaderc/windows/${{ matrix.archAltValue }}/include/glslang/"
+          grep -q '^#define PL_HAVE_GLSLANG 1' install/include/libplacebo/config.h
+          ninja -C build -t deps | grep -o '[^ ]*/glslang/[^ ]*' | sort -u > glslang-headers.txt || true
+          cat glslang-headers.txt
+          if ! grep -q "${GLSLANG_INCLUDE}build_info.h" glslang-headers.txt || grep -q -v "$GLSLANG_INCLUDE" glslang-headers.txt; then
+            echo "::error::libplacebo has to be compiled against the glslang headers in ${GLSLANG_INCLUDE} only"
+            exit 1
+          fi
         shell: msys2 {0}
 
       - name: Upload libplacebo artefacts

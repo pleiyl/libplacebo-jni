@@ -391,6 +391,7 @@
 @set have-symver-asm-label yes
 @c @set have-symver-gnu-asm no
 @c @set have-vfp-args no
+@c @set have-x86-32-7regs no
 @c @set have-xform-asm no
 @c @set have-xmm-clobbers no
 @c @set have-dpi-awareness-context no
