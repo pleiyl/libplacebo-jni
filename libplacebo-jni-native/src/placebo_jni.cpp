@@ -3424,8 +3424,9 @@ JNIEXPORT jboolean JNICALL Java_com_grill_placebo_PlaceboManager_plRenderUiOnly
     pl_renderer placebo_renderer = reinterpret_cast<pl_renderer>(renderer);
     struct ui *ui_instance = reinterpret_cast<struct ui *>(ui);
 
-    // The HDR metadata is left out and so zeroed, which is PL_HDR_METADATA_NONE.
-    // GCC 10 rejects that macro, a C compound literal, inside this initializer.
+    // All zero, HDR metadata included, is what resets the swapchain. Not
+    // PL_HDR_METADATA_NONE for .hdr: that is an enum value of 1, which lands in
+    // the first field of the struct as a mastering display primary.
     struct pl_color_space hint = {
         .primaries = PL_COLOR_PRIM_UNKNOWN,
         .transfer = PL_COLOR_TRC_UNKNOWN,
