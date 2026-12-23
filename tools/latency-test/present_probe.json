@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_PXTEST_present_probe",
+        "type": "GLOBAL",
+        "library_path": "./libpresent_probe.so",
+        "api_version": "1.4.321",
+        "implementation_version": "1",
+        "description": "Records when presented frames reach the screen"
+    }
+}

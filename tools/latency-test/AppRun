@@ -1,0 +1,15 @@
+#!/bin/sh
+# Runs the test with the timing layer in place and keeps everything it says.
+here=$(dirname "$(readlink -f "$0")")
+out=${PXTEST_OUT:-$HOME/Downloads}
+mkdir -p "$out" 2>/dev/null || out=$HOME
+export PXTEST_OUT="$out"
+export PXTEST_PROBE="$here/layer/libpresent_probe.so"
+export VK_ADD_LAYER_PATH="$here/layer${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+export VK_INSTANCE_LAYERS="VK_LAYER_PXTEST_present_probe${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+# Mesa only offers VK_KHR_present_wait to X11 and Wayland windows when asked.
+export vk_khr_present_wait=true
+cd "$out" || exit 1
+exec "$here/jre/bin/java" -Xmx256m -XX:+UseSerialGC -XX:ErrorFile="$out/renderer-test-crash.txt" \
+    --enable-native-access=ALL-UNNAMED -cp "$here/app" LatencyTest \
+    > "$out/renderer-test-log.txt" 2>&1

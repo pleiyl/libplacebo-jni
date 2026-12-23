@@ -1,0 +1,124 @@
+name: Renderer delay test
+on:
+  workflow_dispatch:
+  push:
+    branches: [ latency-test ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the test app
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:20.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Install git
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+
+      - name: Install build dependencies
+        run: bash .github/scripts/build-linux-arm64.sh setup
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '25'
+
+      # First, because it is quick to fail and the rest is not.
+      - name: Compile the timing layer
+        run: |
+          git clone --quiet --depth 1 --branch v1.4.321 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/vulkan-headers
+          gcc-10 -std=gnu11 -Wall -Wextra -Werror -fsyntax-only -I/tmp/vulkan-headers/include tools/latency-test/present_probe.c
+          mkdir -p /tmp/classes
+          javac -d /tmp/classes $(find libplacebo-jni-java/src/main/java -name '*.java') tools/latency-test/src/*.java
+
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/linux-arm64/prefix
+            build/linux-arm64/src/ffmpeg
+          key: linux-arm64-deps-${{ hashFiles('.github/scripts/build-linux-arm64.sh', 'libplacebo-jni-native/3rdparty/*.patch', 'libplacebo-jni-native/3rdparty/libplacebo/meson.build', 'libplacebo-jni-native/3rdparty/libplacebo/src/**') }}
+
+      - name: Build shaderc, Little-CMS, FFmpeg and libplacebo
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: bash .github/scripts/build-linux-arm64.sh deps
+
+      # Kept even when something further down fails.
+      - name: Save built dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            build/linux-arm64/prefix
+            build/linux-arm64/src/ffmpeg
+          key: ${{ steps.deps.outputs.cache-primary-key }}
+
+      - name: Build libplacebo-jni
+        run: bash .github/scripts/build-linux-arm64.sh renderer
+
+      - name: Pack the test app
+        run: bash tools/latency-test/build.sh
+
+      - name: Upload the test app
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-delay-test-arm64
+          path: renderer-delay-test-arm64.AppImage
+          if-no-files-found: error
+
+  # There is no screen here. This shows that the app runs, draws and writes its
+  # results, not how fast anything is.
+  try:
+    name: Try it on a virtual screen
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    container: ubuntu:24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Install a virtual screen and a software Vulkan driver
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            libvulkan1 libstdc++6 libdrm2 libx11-6 libx11-xcb1 zlib1g \
+            libva2 libva-drm2 libva-x11-2 mesa-vulkan-drivers xvfb imagemagick
+
+      - name: Download the test app
+        uses: actions/download-artifact@v4
+        with:
+          name: renderer-delay-test-arm64
+
+      - name: Run it and take pictures
+        shell: bash
+        run: |
+          mkdir -p out && chmod +x *.AppImage
+          Xvfb :9 -screen 0 1920x1080x24 & sleep 2
+          export DISPLAY=:9 APPIMAGE_EXTRACT_AND_RUN=1 PXTEST_OUT=$PWD/out PXTEST_SCALE=0.25
+          timeout 420 ./renderer-delay-test-arm64.AppImage & app=$!
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
+            sleep 5
+            kill -0 $app 2>/dev/null || break
+            import -window root out/screen-$i.png || true
+          done
+          status=0; wait $app || status=$?
+          head -c 30000 out/renderer-test-log.txt; ls -la out
+          exit $status
+
+      - name: Upload results and pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trial-run
+          path: out
