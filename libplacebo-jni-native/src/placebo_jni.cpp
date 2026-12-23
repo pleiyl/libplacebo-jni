@@ -1775,11 +1775,8 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateClockedSwa
 // the least queueing. Opt-in, so that both can be measured on the same device.
 static bool lowLatencyRequested()
 {
-    static const bool requested = [] {
-        const char *value = std::getenv("PLACEBO_JNI_LOW_LATENCY");
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    return requested;
+    const char *value = std::getenv("PLACEBO_JNI_LOW_LATENCY");
+    return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
 extern "C"
