@@ -45,8 +45,8 @@ cp "$native/3rdparty/libplacebo/3rdparty/fast_float/LICENSE-MIT" "$licenses/fast
 cp "$root/build/linux-arm64/src/ffmpeg/COPYING.LGPLv2.1" "$licenses/ffmpeg.txt"
 sed -n '/^This software is available under 2 licenses/,/^\*\//p' "$native/src/stb_image_write.h" > "$licenses/stb_image_write.txt"
 sed -n '/^\/\/ Copyright (c) 2021 Advanced Micro/,/^\/\/ THE SOFTWARE\./p' "$native/src/ffx_fsr1.h" > "$licenses/fidelityfx-fsr.txt"
-while read -r name path; do
-    curl -fsSL --retry 3 -o "$licenses/$name.txt" "https://raw.githubusercontent.com/$path"
+while read -r part path; do
+    curl -fsSL --retry 3 -o "$licenses/$part.txt" "https://raw.githubusercontent.com/$path"
 done <<'END'
 shaderc google/shaderc/v2024.0/LICENSE
 glslang KhronosGroup/glslang/14.0.0/LICENSE.txt
