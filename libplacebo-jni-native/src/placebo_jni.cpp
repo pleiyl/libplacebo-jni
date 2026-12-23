@@ -1771,14 +1771,36 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateClockedSwa
   return reinterpret_cast<jlong>(placebo_swapchain);
 }
 
+// Set PLACEBO_JNI_LOW_LATENCY=1 to trade the default present mode for the one with
+// the least queueing. Opt-in, so that both can be measured on the same device.
+static bool lowLatencyRequested()
+{
+    static const bool requested = [] {
+        const char *value = std::getenv("PLACEBO_JNI_LOW_LATENCY");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return requested;
+}
+
 extern "C"
 JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainWithBestPresentMode
   (JNIEnv *env, jobject obj, jlong placebo_vulkan, jlong surface, jboolean vsync) {
   pl_vulkan vulkan = reinterpret_cast<pl_vulkan>(placebo_vulkan);
   VkSurfaceKHR vkSurfaceKHR = reinterpret_cast<VkSurfaceKHR>(static_cast<uint64_t>(surface));
   VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR; // Default mode
+  int swapchain_depth = 1; // do not queue frames
 
-  if(vsync) {
+  // FIFO shows every frame in turn, so of two that arrive close together the
+  // second waits a whole refresh longer. MAILBOX shows the newest one at the next
+  // vblank and drops the other, still without tearing. IMMEDIATE does not wait at
+  // all, so it stays the choice when V-Sync is off and the surface offers it.
+  if (lowLatencyRequested()
+      && (vsync || !isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_IMMEDIATE_KHR, vkSurfaceKHR))
+      && isPresentModeSupportedByPhysicalDevice(vulkan->phys_device, VK_PRESENT_MODE_MAILBOX_KHR, vkSurfaceKHR)) {
+      LogCallbackFunction(nullptr, PL_LOG_INFO, "Using VK_PRESENT_MODE_MAILBOX_KHR present mode (low latency requested)");
+      present_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+      swapchain_depth = 2; // MAILBOX needs a third image, see plCreateSwapchainForPacing
+  } else if(vsync) {
       LogCallbackFunction(nullptr, PL_LOG_INFO, "Using VK_PRESENT_MODE_FIFO_KHR present mode with V-Sync enabled");
       present_mode = VK_PRESENT_MODE_FIFO_KHR;
   } else {
@@ -1809,10 +1831,12 @@ JNIEXPORT jlong JNICALL Java_com_grill_placebo_PlaceboManager_plCreateSwapchainW
   struct pl_vulkan_swapchain_params swapchain_params = {
       .surface = vkSurfaceKHR,
       .present_mode = present_mode,
-      .swapchain_depth = 1, // do not queue frames
+      .swapchain_depth = swapchain_depth,
   };
 
   pl_swapchain placebo_swapchain = pl_vulkan_create_swapchain(vulkan, &swapchain_params);
+  if (placebo_swapchain && swapchain_depth > 1)
+      g_deep_swapchain.store(placebo_swapchain);
   return reinterpret_cast<jlong>(placebo_swapchain);
 }
 
