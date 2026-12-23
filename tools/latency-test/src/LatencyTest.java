@@ -40,6 +40,7 @@ public final class LatencyTest {
     private final double scale = Double.parseDouble(System.getenv().getOrDefault("PXTEST_SCALE", "1"));
     private final List<String> report = new ArrayList<>();
     private final List<String> raw = new ArrayList<>();
+    private final List<String> overview = new ArrayList<>();
     private final List<String> rendererLog = new ArrayList<>();
     private volatile String presentMode = "unknown";
 
@@ -112,21 +113,24 @@ public final class LatencyTest {
 
         this.heading("STEADY STREAM", "60 fps, every frame on time");
         for (final Mode mode : List.of(NORMAL, LOW_LATENCY, NO_VSYNC)) {
-            this.summarise(mode.name, this.paced(mode, Quality.FAST, full, 6, false, mode.name, "steady stream"));
+            final List<Timing> timings = this.paced(mode, Quality.FAST, full, 6, false, mode.name, "steady stream");
+            this.summarise("Steady: ", mode.name, this.presentMode, timings);
         }
 
         this.heading("UNEVEN STREAM", "60 fps, frames arriving late and bunched up, like over Wi-Fi");
         final List<List<Timing>> uneven = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
+        final String[] unevenModes = new String[3];
         for (int round = 0; round < 2; round++) {
             // Taking turns, so that the device warming up does not count against one of them.
             int i = 0;
             for (final Mode mode : List.of(NORMAL, LOW_LATENCY, NO_VSYNC)) {
-                uneven.get(i++).addAll(this.paced(mode, Quality.FAST, full, 8, true, mode.name, "uneven stream"));
+                uneven.get(i).addAll(this.paced(mode, Quality.FAST, full, 8, true, mode.name, "uneven stream"));
+                unevenModes[i++] = this.presentMode;
             }
         }
-        this.summarise(NORMAL.name, uneven.get(0));
-        this.summarise(LOW_LATENCY.name, uneven.get(1));
-        this.summarise(NO_VSYNC.name, uneven.get(2));
+        this.summarise("Uneven: ", NORMAL.name, unevenModes[0], uneven.get(0));
+        this.summarise("Uneven: ", LOW_LATENCY.name, unevenModes[1], uneven.get(1));
+        this.summarise("Uneven: ", NO_VSYNC.name, unevenModes[2], uneven.get(2));
 
         this.heading("PICTURE QUALITY", "low latency mode, steady stream");
         for (final Quality quality : Quality.values()) {
@@ -134,9 +138,12 @@ public final class LatencyTest {
             this.quality("720p stream, " + quality.name().toLowerCase(Locale.ROOT) + " quality", quality, small);
         }
 
-        final List<String> page = new ArrayList<>(this.report.subList(Math.min(11, this.report.size()), this.report.size()));
         this.save();
-        page.addFirst("Done. Results are saved in Downloads. Press any button to close.");
+        final List<String> page = new ArrayList<>(List.of(
+                "Done. Saved in Downloads. Press any button to close.", "",
+                String.format(Locale.ROOT, "%-38s %10s %10s", "Delay in ms at " + Math.round(1000 / this.refreshMs) + " Hz",
+                        "typical", "1 in 100")));
+        page.addAll(this.overview);
         this.finish(full, page);
     }
 
@@ -234,6 +241,7 @@ public final class LatencyTest {
 
     private void quality(final String name, final Quality quality, final Native.Frame[] frames) {
         final List<Timing> timings = this.paced(LOW_LATENCY, quality, frames, 4, false, name, "picture quality");
+        final String mode = this.presentMode;
         final long swapchain = this.open(NO_VSYNC, quality);
         for (int i = 0; i < 30; i++) {
             this.render(frames[i % RING], i, swapchain);
@@ -248,8 +256,9 @@ public final class LatencyTest {
         final double cost = (System.nanoTime() - start) / 1e6 / Math.max(count, 1);
         this.close(swapchain);
         this.probe.drain();
-        this.summarise(name, timings);
-        this.line(String.format(Locale.ROOT, "    flat out:  %.2f ms per frame (%.0f fps)", cost, 1000 / cost));
+        this.summarise("", name, mode, timings);
+        this.line(String.format(Locale.ROOT, "    flat out:  %.2f ms per frame (%.0f fps) in %s mode",
+                cost, 1000 / cost, this.presentMode));
     }
 
     // ----------------------------------------------------------- helpers --
@@ -334,7 +343,7 @@ public final class LatencyTest {
         }
     }
 
-    private void summarise(final String name, final List<Timing> timings) {
+    private void summarise(final String stage, final String name, final String mode, final List<Timing> timings) {
         final List<Double> delay = new ArrayList<>();
         final List<Double> render = new ArrayList<>();
         final int[] held = new int[5];
@@ -356,13 +365,15 @@ public final class LatencyTest {
             }
         }
         this.line("");
-        this.line("  " + name + "  [" + this.presentMode + "]");
+        this.line("  " + name + "  [" + mode + "]");
         if (delay.isEmpty()) {
             this.line("    no frame was reported as shown");
             return;
         }
         this.line(String.format(Locale.ROOT, "    delay:     typical %.1f ms, 1 in 20 above %.1f ms, 1 in 100 above %.1f ms",
                 percentile(delay, 50), percentile(delay, 95), percentile(delay, 99)));
+        this.overview.add(String.format(Locale.ROOT, "%-38s %10.1f %10.1f", stage + name,
+                percentile(delay, 50), percentile(delay, 99)));
         this.line(String.format(Locale.ROOT, "    frames:    %d shown, %d replaced by a newer one, %d not reported",
                 delay.size(), replaced, unknown));
         final int total = Math.max(1, Arrays.stream(held).sum());

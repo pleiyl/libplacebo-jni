@@ -104,27 +104,28 @@ jobs:
         shell: bash
         run: |
           mkdir -p out && chmod +x *.AppImage
-          Xvfb :9 -screen 0 1920x1080x24 & screen=$!; sleep 2
+          # Small, so that a processor can draw it at 60 fps.
+          Xvfb :9 -screen 0 960x540x24 & screen=$!; sleep 2
           trap "kill $screen" EXIT
           export DISPLAY=:9 APPIMAGE_EXTRACT_AND_RUN=1 PXTEST_OUT=$PWD/out PXTEST_SCALE=0.25
           # The software driver reports no screen times, so make some up.
           export PXTEST_FAKE_SCREEN=1
           timeout 420 ./renderer-delay-test-arm64.AppImage & app=$!
-          for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
-            sleep 5
+          for i in $(seq 10 80); do
+            sleep 3
             kill -0 $app 2>/dev/null || break
             import -window root out/screen-$i.png || true
           done
           status=0; wait $app || status=$?
           head -c 30000 out/renderer-test-log.txt; ls -la out
-          grep -q "720p stream, high quality" out/renderer-test-120hz.txt
+          grep -q "720p stream, high quality" out/renderer-test-*hz.txt
           exit $status
 
       - name: Run it where screen times are not available
         shell: bash
         run: |
           mkdir -p out/without && export DISPLAY=:9 APPIMAGE_EXTRACT_AND_RUN=1 PXTEST_OUT=$PWD/out/without PXTEST_SCALE=0.05
-          Xvfb :9 -screen 0 1920x1080x24 & sleep 2
+          Xvfb :9 -screen 0 960x540x24 & sleep 2
           timeout 200 ./renderer-delay-test-arm64.AppImage
           grep "WARNING" out/without/renderer-test-60hz.txt
 
