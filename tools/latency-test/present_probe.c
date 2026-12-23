@@ -5,6 +5,9 @@
 // not have to know, so this can sit under any Vulkan program. A program that
 // wants the numbers loads the same library and calls probe_drain().
 //
+// With PXTEST_FAKE_SCREEN=1 a made up 120 Hz screen stands in for the real one, so
+// that all of this can be tried where the driver cannot report anything.
+//
 // Times are CLOCK_MONOTONIC in nanoseconds, the clock behind System.nanoTime().
 
 #define _GNU_SOURCE
@@ -77,6 +80,7 @@ static struct {
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct chain *g_chains;
+static bool g_fake;
 static struct probe_info g_info;
 static struct probe_present g_records[RECORDS_SIZE];
 static unsigned g_records_head, g_records_tail;
@@ -86,6 +90,17 @@ static int64_t now_ns(void)
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL fake_WaitForPresentKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t id, uint64_t timeout)
+{
+    (void) device, (void) swapchain, (void) id, (void) timeout;
+    const int64_t refresh = 1000000000 / 120;
+    const int64_t blank = (now_ns() / refresh + 1) * refresh;
+    const struct timespec until = { blank / 1000000000, blank % 1000000000 };
+    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL);
+    return VK_SUCCESS;
 }
 
 static void record(uint64_t id, int64_t called_ns, int64_t shown_ns, int64_t status)
@@ -236,7 +251,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     const uint64_t id = ++c->last_id;
     if (!D.WaitForPresentKHR) {
         const VkResult res = D.QueuePresentKHR(queue, info);
-        record(id, called_ns, 0, STATUS_UNSUPPORTED);
+        record(id, called_ns, now_ns(), STATUS_UNSUPPORTED); // all there is to go by
         return res;
     }
 
@@ -248,7 +263,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     };
     VkPresentInfoKHR with_id = *info;
     with_id.pNext = &present_id;
-    const VkResult res = D.QueuePresentKHR(queue, &with_id);
+    const VkResult res = D.QueuePresentKHR(queue, g_fake ? info : &with_id);
     if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
         return res;
 
@@ -380,11 +395,15 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_CreateDevice(
     if (wait)
         LOAD(WaitForPresentKHR);
 #undef LOAD
+    const char *fake = getenv("PXTEST_FAKE_SCREEN");
+    g_fake = !D.WaitForPresentKHR && fake && strcmp(fake, "1") == 0;
+    if (g_fake)
+        D.WaitForPresentKHR = fake_WaitForPresentKHR;
     pthread_mutex_lock(&g_lock);
-    g_info.can_wait = D.WaitForPresentKHR != NULL;
+    g_info.can_wait = g_fake ? 2 : D.WaitForPresentKHR != NULL;
     pthread_mutex_unlock(&g_lock);
     fprintf(stderr, "[present probe] screen times are %s\n",
-            D.WaitForPresentKHR ? "available" : "not available from this driver");
+            g_fake ? "made up" : D.WaitForPresentKHR ? "available" : "not available from this driver");
     return res;
 }
 

@@ -151,7 +151,7 @@ final class Native {
             for (int i = 0; i < count; i++) {
                 final long at = (long) i * RECORD_SIZE;
                 presents.add(new Present(this.records.get(JAVA_LONG, at + 8), this.records.get(JAVA_LONG, at + 16),
-                        this.records.get(JAVA_LONG, at + 24) == 0));
+                        this.records.get(JAVA_LONG, at + 24) != 1));
             }
             return presents;
         }

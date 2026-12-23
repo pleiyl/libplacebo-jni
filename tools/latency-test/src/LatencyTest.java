@@ -158,12 +158,19 @@ public final class LatencyTest {
                 gaps.add((presents.get(i).shownNs() - presents.get(i - 1).shownNs()) / 1e6);
             }
         }
+        final int source = this.probe.info()[0];
         if (gaps.size() < 10) {
-            this.line("Problem:   the display did not report when frames were shown (" + presents.size()
-                    + " presented, driver support " + this.probe.info()[0] + ")");
-            throw new IllegalStateException("No screen times, so there is nothing to measure");
+            throw new IllegalStateException("The display reported " + gaps.size() + " of " + presents.size()
+                    + " frames as shown (driver support " + source + ")");
         }
         this.refreshMs = percentile(gaps, 50);
+        if (source == 2) {
+            this.line("WARNING:   made up screen times, for trying the test itself");
+        } else if (source == 0) {
+            this.line("WARNING:   this driver cannot tell when a frame is on the screen. The delays below end when");
+            this.line("           the frame was handed to the system, and the refresh rate is assumed.");
+            this.refreshMs = 1000.0 / 60;
+        }
     }
 
     private List<Timing> paced(final Mode mode, final Quality quality, final Native.Frame[] frames,
