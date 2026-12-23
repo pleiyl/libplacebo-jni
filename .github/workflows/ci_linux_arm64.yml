@@ -36,7 +36,18 @@ jobs:
           distribution: 'zulu'
           java-version: '25'
 
+      # Everything the renderer links against, for as long as none of it changes.
+      - name: Restore built dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/linux-arm64/prefix
+            build/linux-arm64/src/ffmpeg
+          key: linux-arm64-deps-${{ hashFiles('.github/scripts/build-linux-arm64.sh', 'libplacebo-jni-native/3rdparty/*.patch', 'libplacebo-jni-native/3rdparty/libplacebo/meson.build', 'libplacebo-jni-native/3rdparty/libplacebo/src/**') }}
+
       - name: Build shaderc, Little-CMS, FFmpeg and libplacebo
+        if: steps.deps.outputs.cache-hit != 'true'
         run: bash .github/scripts/build-linux-arm64.sh deps
 
       - name: Build libplacebo-jni and check its ABI
