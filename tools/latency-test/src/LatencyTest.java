@@ -140,7 +140,7 @@ public final class LatencyTest {
 
         this.save();
         final List<String> page = new ArrayList<>(List.of(
-                "Done. Saved in Downloads. Press any button to close.", "",
+                "Done. Saved in Downloads. Tap the screen to close.", "",
                 String.format(Locale.ROOT, "%-38s %10s %10s", "Delay in ms at " + Math.round(1000 / this.refreshMs) + " Hz",
                         "typical", "1 in 100")));
         page.addAll(this.overview);
@@ -315,7 +315,15 @@ public final class LatencyTest {
     }
 
     /** When each frame is handed over. The same unevenness every time, so that modes can be compared. */
-    private static long[] schedule(final int count, final boolean uneven, final long start) {
+    private long[] schedule(final int count, final boolean uneven, final long start) {
+        // How long a frame waits depends on where in the refresh it arrives. At 120 Hz that hardly
+        // moves during a stage, so the result would be down to the moment the stage began. The rate
+        // is nudged there, by less than half a percent, to go through the whole refresh three times.
+        double periodMs = 1000 / STREAM_FPS;
+        final double refreshes = periodMs / this.refreshMs;
+        if (Math.abs(refreshes - Math.round(refreshes)) * count < 3) {
+            periodMs = this.refreshMs * (Math.round(refreshes) + 3.0 / count);
+        }
         final Random random = new Random(165);
         final long[] due = new long[count];
         long previous = 0;
@@ -327,7 +335,7 @@ public final class LatencyTest {
                     lateMs += 8 + random.nextDouble() * 12;
                 }
             }
-            due[i] = Math.max(start + (long) (i * 1e9 / STREAM_FPS + lateMs * 1e6), previous + 200_000);
+            due[i] = Math.max(start + (long) ((i * periodMs + lateMs) * 1e6), previous + 200_000);
             previous = due[i];
         }
         return due;
