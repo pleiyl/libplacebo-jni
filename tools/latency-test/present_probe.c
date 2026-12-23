@@ -92,15 +92,19 @@ static int64_t now_ns(void)
     return (int64_t) ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+// A frame is there from the first made up refresh after it was first asked about.
 static VKAPI_ATTR VkResult VKAPI_CALL fake_WaitForPresentKHR(
     VkDevice device, VkSwapchainKHR swapchain, uint64_t id, uint64_t timeout)
 {
-    (void) device, (void) swapchain, (void) id, (void) timeout;
+    (void) device, (void) swapchain, (void) timeout;
+    static uint64_t asked;
+    static int64_t blank;
     const int64_t refresh = 1000000000 / 120;
-    const int64_t blank = (now_ns() / refresh + 1) * refresh;
-    const struct timespec until = { blank / 1000000000, blank % 1000000000 };
-    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL);
-    return VK_SUCCESS;
+    if (id != asked) {
+        asked = id;
+        blank = (now_ns() / refresh + 1) * refresh;
+    }
+    return now_ns() < blank ? VK_TIMEOUT : VK_SUCCESS;
 }
 
 static void record(uint64_t id, int64_t called_ns, int64_t shown_ns, int64_t status)
@@ -146,15 +150,18 @@ static void *waiter(void *arg)
         c->tail++;
         pthread_mutex_unlock(&c->lock);
 
-        // Short waits, so that destroying the swapchain is never held up.
-        VkResult res = VK_TIMEOUT;
-        for (int i = 0; i < 20 && res == VK_TIMEOUT; i++) {
-            res = D.WaitForPresentKHR(c->device, c->handle, id, 50000000);
+        // Asks again and again instead of waiting, and never during a present: when both happen
+        // at once, Mesa before 26.3.3 corrupts its list of pending frames (Mesa commit 0fe1e132).
+        const int64_t give_up = now_ns() + 1000000000;
+        VkResult res;
+        for (;;) {
             pthread_mutex_lock(&c->lock);
+            res = D.WaitForPresentKHR(c->device, c->handle, id, 0);
             const bool stop = c->stop;
             pthread_mutex_unlock(&c->lock);
-            if (stop)
+            if (res != VK_TIMEOUT || stop || now_ns() > give_up)
                 break;
+            nanosleep(&(const struct timespec) { .tv_nsec = 100000 }, NULL);
         }
         const bool shown = res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR;
         record(id, called_ns, now_ns(), shown ? STATUS_SHOWN : STATUS_NOT_REPORTED);
@@ -263,12 +270,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL layer_QueuePresentKHR(VkQueue queue, const
     };
     VkPresentInfoKHR with_id = *info;
     with_id.pNext = &present_id;
+    // Not while waiter() is asking. The made up screen can be asked at any time, and with the
+    // software driver it is for, all the drawing happens in this call.
+    if (!g_fake)
+        pthread_mutex_lock(&c->lock);
     const VkResult res = D.QueuePresentKHR(queue, g_fake ? info : &with_id);
-    if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
-        return res;
-
-    pthread_mutex_lock(&c->lock);
-    if (c->head - c->tail < QUEUE_SIZE) {
+    if (g_fake)
+        pthread_mutex_lock(&c->lock);
+    if ((res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) && c->head - c->tail < QUEUE_SIZE) {
         c->queue[c->head % QUEUE_SIZE].id = id;
         c->queue[c->head % QUEUE_SIZE].called_ns = called_ns;
         c->head++;

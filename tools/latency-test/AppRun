@@ -9,7 +9,10 @@ export VK_ADD_LAYER_PATH="$here/layer${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
 export VK_INSTANCE_LAYERS="VK_LAYER_PXTEST_present_probe${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
 # Mesa only offers VK_KHR_present_wait to X11 and Wayland windows when asked.
 export vk_khr_present_wait=true
+# With Steam's frame limit on, Game Mode shows every mode as FIFO without saying so. This
+# makes its Vulkan layer offer only FIFO then, so that the report names what really ran.
+export GAMESCOPE_WSI_FRAME_LIMITER_AWARE=1
 cd "$out" || exit 1
 exec "$here/jre/bin/java" -Xmx256m -XX:+UseSerialGC -XX:ErrorFile="$out/renderer-test-crash.txt" \
     --enable-native-access=ALL-UNNAMED -cp "$here/app" LatencyTest \
-    > "$out/renderer-test-log.txt" 2>&1
+    >> "$out/renderer-test-log.txt" 2>&1

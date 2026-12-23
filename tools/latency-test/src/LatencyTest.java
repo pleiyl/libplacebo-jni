@@ -51,6 +51,8 @@ public final class LatencyTest {
     private long surface;
     private long renderer;
     private double refreshMs;
+    private String warning = "";
+    private Path file;
 
     public static void main(final String[] args) {
         final LatencyTest test = new LatencyTest();
@@ -102,22 +104,31 @@ public final class LatencyTest {
         final Native.Frame[] small = ring(1280, 720);
 
         this.show(full, "Renderer delay test", "", "This takes about two minutes.", "Please leave it alone until it is done.");
-        this.measureRefresh(full);
+        this.measureRefresh(small); // less to copy, so that drawing keeps up with the screen
         this.line(String.format(Locale.ROOT, "Screen:    %dx%d at %.2f Hz (%.2f ms per refresh)",
                 this.window.width, this.window.height, 1000 / this.refreshMs, this.refreshMs));
         final int[] info = this.probe.info();
         this.line("Swapchain: at least " + info[2] + " images, format " + info[3] + ", colour space " + info[4]);
+        if (info[1] != 1) { // Game Mode's Vulkan layer asks the driver for MAILBOX whatever the mode is
+            this.warn("Not Game Mode, so low latency and V-Sync off look faster than they are.");
+        }
         this.line("");
-        this.line("Delay is from the moment a frame is due to the moment the screen starts showing it.");
+        this.line("Delay is from the moment a frame is due to the moment the system takes it for the next refresh.");
+        this.line("In Game Mode it is on the screen about 2 to 5 ms later, much the same in every mode. Copying the");
+        this.line("picture to the graphics chip is part of it, which a stream decoded in hardware does not need.");
+        this.line("Rendering is the time in the call. In low latency mode that ends before the graphics chip is done.");
         this.line("Typical is the median. 1 in 20 and 1 in 100 are how bad the worst frames get.");
 
         this.heading("STEADY STREAM", "60 fps, every frame on time");
         for (final Mode mode : List.of(NORMAL, LOW_LATENCY, NO_VSYNC)) {
             final List<Timing> timings = this.paced(mode, Quality.FAST, full, 6, false, mode.name, "steady stream");
             this.summarise("Steady: ", mode.name, this.presentMode, timings);
+            if (mode == LOW_LATENCY && this.presentMode.equals("FIFO")) {
+                this.warn("Frame limit was on, so only Normal was tested. Turn on Disable Frame Limit.");
+            }
         }
 
-        this.heading("UNEVEN STREAM", "60 fps, frames arriving late and bunched up, like over Wi-Fi");
+        this.heading("UNEVEN STREAM", "60 fps, 1 frame in 5 arrives 8 to 20 ms late, like over bad Wi-Fi");
         final List<List<Timing>> uneven = List.of(new ArrayList<>(), new ArrayList<>(), new ArrayList<>());
         final String[] unevenModes = new String[3];
         for (int round = 0; round < 2; round++) {
@@ -140,9 +151,9 @@ public final class LatencyTest {
 
         this.save();
         final List<String> page = new ArrayList<>(List.of(
-                "Done. Saved in Downloads. Tap the screen to close.", "",
+                "Done. Saved in Downloads. Tap the screen or use Exit Game to close.", this.warning,
                 String.format(Locale.ROOT, "%-38s %10s %10s", "Delay in ms at " + Math.round(1000 / this.refreshMs) + " Hz",
-                        "typical", "1 in 100")));
+                        "typical", "1 in 20")));
         page.addAll(this.overview);
         this.finish(full, page);
     }
@@ -170,7 +181,9 @@ public final class LatencyTest {
             throw new IllegalStateException("The display reported " + gaps.size() + " of " + presents.size()
                     + " frames as shown (driver support " + source + ")");
         }
-        this.refreshMs = percentile(gaps, 50);
+        // Where drawing took longer than a refresh, a gap is two of them. Those do not count.
+        final double shortest = percentile(gaps, 10);
+        this.refreshMs = percentile(gaps.stream().filter(gap -> gap <= shortest * 1.5).toList(), 50);
         if (source == 2) {
             this.line("WARNING:   made up screen times, for trying the test itself");
         } else if (source == 0) {
@@ -181,7 +194,7 @@ public final class LatencyTest {
     }
 
     private List<Timing> paced(final Mode mode, final Quality quality, final Native.Frame[] frames,
-                               final double seconds, final boolean uneven, final String... caption) {
+                               final double seconds, final boolean uneven, final String... caption) throws IOException {
         for (final Native.Frame frame : frames) {
             frame.text(List.of(caption));
         }
@@ -202,11 +215,11 @@ public final class LatencyTest {
             this.window.poll();
             waitUntil(due[i]);
             begin[i] = System.nanoTime();
-            if (!this.placebo.plRenderAvFrame(frame.address(), this.vulkan, swapchain, this.renderer)) {
-                throw new IllegalStateException("The renderer refused a frame in " + mode.name);
-            }
+            this.draw(frame, swapchain);
             end[i] = System.nanoTime();
         }
+        // Of this chip only. How long drawing takes means little without it.
+        final String clock = firstLine("/sys/class/devfreq/3d00000.gpu/cur_freq");
         LockSupport.parkNanos(200_000_000);
         final List<Native.Probe.Present> presents = this.probe.drain();
         this.close(swapchain);
@@ -230,35 +243,19 @@ public final class LatencyTest {
             timings.add(new Timing(due[i], begin[i], end[i], shown, replaced));
         }
 
-        this.raw.add("# " + String.join(", ", caption) + ", " + this.presentMode);
+        this.raw.add("# " + String.join(", ", caption) + ", " + this.presentMode + ", graphics chip at " + clock + " Hz");
         for (final Timing t : timings) {
             this.raw.add(String.format(Locale.ROOT, "%.3f %.3f %.3f %s", (t.due - due[0]) / 1e6, (t.begin - t.due) / 1e6,
                     (t.end - t.begin) / 1e6, t.shown == 0 ? "-"
                             : String.format(Locale.ROOT, "%.3f%s", (t.shown - t.due) / 1e6, t.replaced ? " r" : "")));
         }
+        this.save(); // so that a crash or Exit Game costs only the stage it happens in
         return timings;
     }
 
-    private void quality(final String name, final Quality quality, final Native.Frame[] frames) {
+    private void quality(final String name, final Quality quality, final Native.Frame[] frames) throws IOException {
         final List<Timing> timings = this.paced(LOW_LATENCY, quality, frames, 4, false, name, "picture quality");
-        final String mode = this.presentMode;
-        final long swapchain = this.open(NO_VSYNC, quality);
-        for (int i = 0; i < 30; i++) {
-            this.render(frames[i % RING], i, swapchain);
-        }
-        final long start = System.nanoTime();
-        final long stop = start + (long) (2e9 * this.scale);
-        int count = 0;
-        while (System.nanoTime() < stop) {
-            this.render(frames[count % RING], count, swapchain);
-            count++;
-        }
-        final double cost = (System.nanoTime() - start) / 1e6 / Math.max(count, 1);
-        this.close(swapchain);
-        this.probe.drain();
-        this.summarise("", name, mode, timings);
-        this.line(String.format(Locale.ROOT, "    flat out:  %.2f ms per frame (%.0f fps) in %s mode",
-                cost, 1000 / cost, this.presentMode));
+        this.summarise("", name, this.presentMode, timings);
     }
 
     // ----------------------------------------------------------- helpers --
@@ -284,19 +281,29 @@ public final class LatencyTest {
     private void render(final Native.Frame frame, final int number, final long swapchain) {
         frame.moveBar(number);
         this.window.poll();
-        if (!this.placebo.plRenderAvFrame(frame.address(), this.vulkan, swapchain, this.renderer)) {
-            throw new IllegalStateException("The renderer refused a frame");
+        this.draw(frame, swapchain);
+    }
+
+    /** libplacebo may refuse a frame while the window changes and wants to be asked again. */
+    private void draw(final Native.Frame frame, final long swapchain) {
+        for (int tries = 1; !this.placebo.plRenderAvFrame(frame.address(), this.vulkan, swapchain, this.renderer); tries++) {
+            if (tries == 20) {
+                throw new IllegalStateException("The renderer refused the same frame " + tries + " times");
+            }
+            this.raw.add("# a frame was refused, trying it again");
+            LockSupport.parkNanos(10_000_000);
         }
     }
 
     private void show(final Native.Frame[] frames, final String... text) {
-        this.hold(frames, List.of(text), 3);
+        // Game Mode changes the refresh rate only after the window has been in front for a moment.
+        this.hold(frames, List.of(text), 8);
     }
 
     private void finish(final Native.Frame[] frames, final List<String> text) {
         this.window.poll();
         this.window.pressed = false;
-        this.hold(frames, text, 40);
+        this.hold(frames, text, this.scale < 1 ? 40 : 600); // long enough to come back to
     }
 
     /** Keeps a page of text up, for as long as given or until something is pressed. */
@@ -318,11 +325,11 @@ public final class LatencyTest {
     private long[] schedule(final int count, final boolean uneven, final long start) {
         // How long a frame waits depends on where in the refresh it arrives. At 120 Hz that hardly
         // moves during a stage, so the result would be down to the moment the stage began. The rate
-        // is nudged there, by less than half a percent, to go through the whole refresh three times.
+        // is nudged there, by one or two percent, to go through the whole refresh twelve times.
         double periodMs = 1000 / STREAM_FPS;
         final double refreshes = periodMs / this.refreshMs;
-        if (Math.abs(refreshes - Math.round(refreshes)) * count < 3) {
-            periodMs = this.refreshMs * (Math.round(refreshes) + 3.0 / count);
+        if (Math.abs(refreshes - Math.round(refreshes)) * count < 12) {
+            periodMs = this.refreshMs * (Math.round(refreshes) + 12.0 / count);
         }
         final Random random = new Random(165);
         final long[] due = new long[count];
@@ -331,7 +338,7 @@ public final class LatencyTest {
             double lateMs = 0;
             if (uneven) {
                 lateMs = Math.abs(random.nextGaussian()) * 1.5;
-                if (random.nextDouble() < 0.04) {
+                if (random.nextDouble() < 0.20) {
                     lateMs += 8 + random.nextDouble() * 12;
                 }
             }
@@ -380,8 +387,13 @@ public final class LatencyTest {
         }
         this.line(String.format(Locale.ROOT, "    delay:     typical %.1f ms, 1 in 20 above %.1f ms, 1 in 100 above %.1f ms",
                 percentile(delay, 50), percentile(delay, 95), percentile(delay, 99)));
-        this.overview.add(String.format(Locale.ROOT, "%-38s %10.1f %10.1f", stage + name,
-                percentile(delay, 50), percentile(delay, 99)));
+        final boolean tooSlow = percentile(delay, 50) > 100; // every frame waits for all the ones before it
+        if (tooSlow) {
+            this.line("    TOO SLOW:  drawing does not keep up with 60 fps, so the delay only shows how far it fell behind");
+        }
+        this.overview.add(tooSlow ? String.format(Locale.ROOT, "%-38s %21s", stage + name, "too slow for 60 fps")
+                : String.format(Locale.ROOT, "%-38s %10.1f %10.1f", stage + name,
+                        percentile(delay, 50), percentile(delay, 95)));
         this.line(String.format(Locale.ROOT, "    frames:    %d shown, %d replaced by a newer one, %d not reported",
                 delay.size(), replaced, unknown));
         final int total = Math.max(1, Arrays.stream(held).sum());
@@ -447,10 +459,20 @@ public final class LatencyTest {
         System.out.println(text);
     }
 
+    private void warn(final String text) {
+        this.warning = text; // for the last page
+        this.line("WARNING:   " + text);
+    }
+
     private Path save() throws IOException {
-        final Path folder = Path.of(System.getenv().getOrDefault("PXTEST_OUT", "."));
-        final String rate = this.refreshMs > 0 ? Math.round(1000 / this.refreshMs) + "hz" : "failed";
-        final Path file = folder.resolve("renderer-test-" + rate + ".txt");
+        if (this.file == null) {
+            final Path folder = Path.of(System.getenv().getOrDefault("PXTEST_OUT", "."));
+            final String name = "renderer-test-" + (this.refreshMs > 0 ? Math.round(1000 / this.refreshMs) + "hz" : "failed");
+            this.file = folder.resolve(name + ".txt");
+            for (int i = 2; Files.exists(this.file); i++) { // never replaces an earlier run
+                this.file = folder.resolve(name + "-" + i + ".txt");
+            }
+        }
         final List<String> all = new ArrayList<>(this.report);
         all.add("");
         all.add("---- everything below is detail for working on the renderer ----");
@@ -461,8 +483,8 @@ public final class LatencyTest {
         all.add("");
         all.add("due ms, call began after, call took, shown after due (r: replaced)");
         all.addAll(this.raw);
-        Files.write(file, all);
-        return file;
+        Files.write(this.file, all);
+        return this.file;
     }
 
     private static String firstLine(final String path) {

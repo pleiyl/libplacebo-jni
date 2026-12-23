@@ -34,6 +34,34 @@ install -m 755 "$here/AppRun" "$app/AppRun"
 printf '[Desktop Entry]\nType=Application\nName=Renderer Delay Test\nExec=AppRun\nIcon=renderer-delay-test\nCategories=Utility;\n' \
     > "$app/renderer-delay-test.desktop"
 
+# Everything inside comes with its license. The Java runtime keeps its own in jre/legal.
+licenses=$app/licenses
+native=$root/libplacebo-jni-native
+mkdir -p "$licenses"
+cp "$here/THIRD_PARTY.md" "$licenses/README.md"
+cp "$root/LICENSE" "$licenses/libplacebo-jni.txt"
+cp "$native/3rdparty/libplacebo/LICENSE" "$licenses/libplacebo.txt"
+cp "$native/3rdparty/libplacebo/3rdparty/fast_float/LICENSE-MIT" "$licenses/fast_float.txt"
+cp "$root/build/linux-arm64/src/ffmpeg/COPYING.LGPLv2.1" "$licenses/ffmpeg.txt"
+sed -n '/^This software is available under 2 licenses/,/^\*\//p' "$native/src/stb_image_write.h" > "$licenses/stb_image_write.txt"
+sed -n '/^\/\/ Copyright (c) 2021 Advanced Micro/,/^\/\/ THE SOFTWARE\./p' "$native/src/ffx_fsr1.h" > "$licenses/fidelityfx-fsr.txt"
+while read -r name path; do
+    curl -fsSL --retry 3 -o "$licenses/$name.txt" "https://raw.githubusercontent.com/$path"
+done <<'END'
+shaderc google/shaderc/v2024.0/LICENSE
+glslang KhronosGroup/glslang/14.0.0/LICENSE.txt
+spirv-tools KhronosGroup/SPIRV-Tools/v2023.6.rc1/LICENSE
+little-cms mm2/Little-CMS/lcms2.16/LICENSE
+xxhash Cyan4973/xxHash/v0.8.3/LICENSE
+nuklear Immediate-Mode-UI/Nuklear/4.10.7/src/LICENSE
+vulkan-memory-allocator GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.0.1/LICENSE.txt
+vulkan-headers KhronosGroup/Vulkan-Headers/v1.4.321/LICENSE.md
+noto-fonts notofonts/noto-fonts/ffebf8c1ee449e544955a7e813c54f9b73848eac/LICENSE
+appimage-runtime AppImage/type2-runtime/20251108/LICENSE
+END
+find "$licenses" -type f -size -200c | grep . && { echo "a license text is missing" >&2; exit 1; }
+[ -d "$app/jre/legal" ] || { echo "the Java runtime has no license texts" >&2; exit 1; }
+
 curl -fsSL -o "$work/runtime" "$runtime_url"
 echo "$runtime_sha  $work/runtime" | sha256sum -c -
 mksquashfs "$app" "$work/image.squashfs" -root-owned -noappend -comp zstd -quiet

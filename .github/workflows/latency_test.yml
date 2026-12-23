@@ -127,7 +127,7 @@ jobs:
           mkdir -p out/without && export DISPLAY=:9 APPIMAGE_EXTRACT_AND_RUN=1 PXTEST_OUT=$PWD/out/without PXTEST_SCALE=0.05
           Xvfb :9 -screen 0 960x540x24 & sleep 2
           timeout 200 ./renderer-delay-test-arm64.AppImage
-          grep "WARNING" out/without/renderer-test-60hz.txt
+          grep "cannot tell" out/without/renderer-test-60hz.txt
 
       - name: Upload results and pictures
         if: always()
