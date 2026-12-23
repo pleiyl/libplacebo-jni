@@ -187,8 +187,8 @@ public final class LatencyTest {
         if (source == 2) {
             this.line("WARNING:   made up screen times, for trying the test itself");
         } else if (source == 0) {
-            this.line("WARNING:   this driver cannot tell when a frame is on the screen. The delays below end when");
-            this.line("           the frame was handed to the system, and the refresh rate is assumed.");
+            this.warn("This driver cannot tell when a frame is shown, so these delays are too low.");
+            this.line("           They end when the frame was handed to the system, and the refresh rate is assumed.");
             this.refreshMs = 1000.0 / 60;
         }
     }

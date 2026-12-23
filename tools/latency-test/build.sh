@@ -45,6 +45,9 @@ cp "$native/3rdparty/libplacebo/3rdparty/fast_float/LICENSE-MIT" "$licenses/fast
 cp "$root/build/linux-arm64/src/ffmpeg/COPYING.LGPLv2.1" "$licenses/ffmpeg.txt"
 sed -n '/^This software is available under 2 licenses/,/^\*\//p' "$native/src/stb_image_write.h" > "$licenses/stb_image_write.txt"
 sed -n '/^\/\/ Copyright (c) 2021 Advanced Micro/,/^\/\/ THE SOFTWARE\./p' "$native/src/ffx_fsr1.h" > "$licenses/fidelityfx-fsr.txt"
+# jlink leaves out where to get the source of the Java runtime, and which build it is.
+cp "$JAVA_HOME/readme.txt" "$licenses/java-runtime-source-offer.txt"
+cp "$JAVA_HOME/release" "$licenses/java-runtime-build.txt"
 while read -r part path; do
     curl -fsSL --retry 3 -o "$licenses/$part.txt" "https://raw.githubusercontent.com/$path"
 done <<'END'
@@ -59,6 +62,17 @@ vulkan-headers KhronosGroup/Vulkan-Headers/v1.4.321/LICENSE.md
 noto-fonts notofonts/noto-fonts/ffebf8c1ee449e544955a7e813c54f9b73848eac/LICENSE
 appimage-runtime AppImage/type2-runtime/20251108/LICENSE
 END
+# The notices of the fonts themselves, which are embedded in the renderer.
+{
+    echo "Merged Noto Sans: (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'."
+    echo 'Noto Sans Hebrew: Copyright 2022 The Noto Project Authors (https://github.com/notofonts/hebrew)'
+    echo 'Icons: Copyright (C) 2024 by original authors @ fontello.com, among them Font Awesome by Dave Gandy'
+    echo
+    cat "$licenses/noto-fonts.txt"
+} > "$licenses/fonts.txt"
+rm "$licenses/noto-fonts.txt"
+printf '\n%s\n' 'The ProggyClean font in Nuklear: Copyright (c) 2004, 2005 Tristan Grimmer, MIT License' \
+    >> "$licenses/nuklear.txt"
 find "$licenses" -type f -size -200c | grep . && { echo "a license text is missing" >&2; exit 1; }
 [ -d "$app/jre/legal" ] || { echo "the Java runtime has no license texts" >&2; exit 1; }
 
