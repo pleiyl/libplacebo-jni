@@ -12,7 +12,7 @@ This project serves as a demonstration and example of how to achieve JNI integra
 - Meant to be used in combination with FFmpeg for rendering video streams via Vulkan.
 - Compatible with FFmpeg's LGPL license when used via dynamic linking.
 - Supports basic rendering alongside the Vulkan stream using the [Nuklear GUI library](https://github.com/Immediate-Mode-UI/Nuklear).
-- Native libraries are built for Linux x64, Windows x64/x86 and macOS x86_64/arm64.
+- Native libraries are built for Linux x64/arm64, Windows x64/x86 and macOS x86_64/arm64.
 - GitHub Actions scripts are provided for building the native libraries.
 - A demo application showcasing rendering of H.264 or H.265 streams is planned and will be added soon.
 
@@ -42,7 +42,7 @@ platform under `native-binaries/` and extracts the matching one at runtime via
 The natives are git-tracked in
 [`libplacebo-jni-java/src/main/resources/native-binaries/`](./libplacebo-jni-java/src/main/resources/native-binaries).
 Download the artifacts produced by the per-platform workflows and overwrite the
-files there. The five names are fixed, because
+files there. The six names are fixed, because
 `PlaceboManager.getNativeLibraryName()` derives them from `os.name` and
 `os.arch`:
 
@@ -51,6 +51,7 @@ files there. The five names are fixed, because
 | `windows-libjerasure-jni-artifact-64bit` | `libplacebo-jni-native-64.dll` | Windows x64 |
 | `windows-libjerasure-jni-artifact-32bit` | `libplacebo-jni-native-32.dll` | Windows x86 |
 | `linux-libplacebo-jni-artifact-64bit` | `libplacebo-jni-native-64.so` | Linux x64 |
+| `linux-libplacebo-jni-artifact-arm64` | `libplacebo-jni-native-arm64.so` | Linux ARM64 |
 | `macos-libplacebo-jni-artifact-x86_64` | `libplacebo-jni-native-64.dylib` | macOS Intel |
 | `macos-libplacebo-jni-artifact-arm64` | `libplacebo-jni-native-arm64.dylib` | macOS Apple Silicon |
 
